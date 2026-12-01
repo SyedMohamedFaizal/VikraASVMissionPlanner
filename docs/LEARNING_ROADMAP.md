@@ -1,5 +1,7 @@
 # Vikra ASV Mission Planner — 16-Lesson Master Learning Roadmap
 
+> **Protocol update:** This learning document contains historical 5005/5006 examples. For current endpoints, message framing, and command limitations, use [06 — Data Flows and Kamikaze UDP Protocol](06_DATA_FLOWS_AND_COMMUNICATION.md) and [Kamikaze Integration Handoff](KAMIKAZE_INTEGRATION_HANDOFF.md).
+
 This structured curriculum is designed for **ChatGPT** (or any technical mentor) to teach a software developer the entire Vikra ASV Mission Planner codebase interactively, one lesson at a time.
 
 ---

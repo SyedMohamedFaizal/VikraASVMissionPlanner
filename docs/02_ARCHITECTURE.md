@@ -53,10 +53,10 @@ Through safe, incremental modularization, the system separates:
 │                        COMMUNICATION & HARDWARE SERVICES LAYER                         │
 │  ┌─────────────────────────┐  ┌─────────────────────────┐  ┌────────────────────────┐  │
 │  │    TargetUdpReceiver    │  │      CameraManager      │  │ MissionPlannerAdapter  │  │
-│  │  - UDP Port 5005 Bind   │  │  - OpenCvSharp Video    │  │  - MAVLink Serial Port │  │
+│  │  - UDP Port 10050 Bind  │  │  - OpenCvSharp Video    │  │  - MAVLink Serial Port │  │
 │  │  - WSAEADDRINUSE Guard  │  │  - RTSP FFMPEG Stream   │  │  - Pixhawk Telemetry   │  │
 │  │  - CancellationToken    │  │  - Webcam (Index 0)     │  │  - Waypoint Sync Loop  │  │
-│  │  - CSV Packet Parser    │  │  - Frame Dispatch Timer │  │  - MainV2 Integration  │  │
+│  │  - Framed Text Parser   │  │  - Frame Dispatch Timer │  │  - MainV2 Integration  │  │
 │  └─────────────────────────┘  └─────────────────────────┘  └────────────────────────┘  │
 │               │                            │                            │              │
 └───────────────┼────────────────────────────┼────────────────────────────┼──────────────┘
@@ -101,6 +101,6 @@ Through safe, incremental modularization, the system separates:
 ### 3.5 Infrastructure & Hardware Communication (`Services/`)
 - **Role**: Interfacing with external operating system sockets, video feeds, and serial telemetry.
 - **Classes**:
-  - `TargetUdpReceiver`: Manages a dedicated UDP socket on port 5005. Features duplicate-bind prevention, design-time detection, cancellation token integration, and non-blocking error handling.
+  - `TargetUdpReceiver`: Binds to `192.168.56.2:10050`, validates the expected Kamikaze endpoint/payload, and uses cancellation-aware asynchronous reception.
   - `CameraManager`: Manages OpenCV `VideoCapture` streams, acquisition timers, and `BitmapConverter` frame generation.
   - `MissionPlannerAdapter`: Bridges Vikra ASV to ArduPilot / Pixhawk hardware using Mission Planner core assemblies (`MissionPlanner.Comms.SerialPort`, `MAVLinkInterface`, `MainV2`).

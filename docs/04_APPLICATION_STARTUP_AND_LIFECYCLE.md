@@ -42,13 +42,8 @@ This document traces the complete execution lifecycle of Vikra ASV Mission Plann
   │ 4. InitializeMap() (Configures GMap.NET provider)      │
   │ 5. BuildWaypointActionMenu(), RefreshGrid(),           │
   │    RefreshMapFromMission()                             │
-  │ 6. StartTargetReceiver()                               │
-  │    * DesignMode check (skips if in VS Designer)        │
-  │    * Instantiates TargetUdpReceiver(5005)              │
-  │    * Starts async background UDP receive loop          │
-  │    * Graceful error handling if port occupied          │
-  │ 7. LoadSettings() (Reads AppSettings from disk)        │
-  │ 8. Wire Shown event for AutoConnectPixhawk             │
+  │ 6. LoadSettings() (Reads AppSettings from disk)        │
+  │ 7. ApplyTheme() and wire Form Shown startup handler    │
   └──────────────────────────┬─────────────────────────────┘
                              │
                              ▼
@@ -62,7 +57,7 @@ This document traces the complete execution lifecycle of Vikra ASV Mission Plann
   ┌────────────────────────────────────────────────────────┐
   │ Form1 Shutdown & Cleanup                               │
   │ - Form1.OnFormClosing() fires                          │
-  │ - targetUdpReceiver.Stop() & Dispose() (releases 5005) │
+  │ - targetUdpReceiver.Stop() & Dispose() (releases 10050)│
   │ - cameraManager.Stop() & Dispose() (releases webcam)   │
   │ - mainForm disposes                                    │
   │ - SplashScreen.Close() fires                           │
@@ -104,14 +99,17 @@ Inside `Form1()`:
    - Sets drag button to `MouseButtons.Left`.
    - Centers map on default coordinate $(13.0827, 80.2707)$ (Chennai coast default).
    - Configures marker overlays and polygon route overlays.
-4. **`StartTargetReceiver()`**:
+4. **`LoadSettings()`**: Reads `settings.json` or loads default settings (`AppSettings`).
+5. **Theme setup and `Shown` handler registration**: The form applies the active theme and registers one `Shown` handler.
+6. **Form `Shown` event and `StartTargetReceiver()`**:
    - **Critical Design-Time Check**: Evaluates `LicenseManager.UsageMode == LicenseUsageMode.Designtime || DesignMode`. In Visual Studio Designer, it exits immediately, preventing port binding in `devenv.exe`.
+   - Receiver startup occurs after the form is shown, not during `Form1` construction.
    - Disposes any pre-existing receiver.
-   - Instantiates `TargetUdpReceiver(5005)`.
+   - Checks that `192.168.56.2` is assigned locally, then instantiates `TargetUdpReceiver` for `192.168.56.2:10050` and validates sender `192.168.56.1:10050`.
    - Hooks `TargetDataReceived` to update `TargetTracker`.
    - Hooks `ErrorOccurred` to capture socket exceptions non-blockingly.
-   - Calls `targetUdpReceiver.Start()`, launching a background receive loop.
-5. **`LoadSettings()`**: Reads `settings.json` or loads default settings (`AppSettings`). If `AutoConnectPixhawk` is true, the `Shown` event simulates a click on `btnConnect`.
+   - Calls `targetUdpReceiver.Start()`, launching asynchronous reception. If the address is absent or bind fails because it is not yet available, a timer retries startup.
+   - The handler starts the receiver and target stale timer, then optionally connects Pixhawk when `AutoConnectPixhawk` is enabled.
 
 ---
 
@@ -146,7 +144,7 @@ protected override void OnFormClosing(FormClosingEventArgs e)
 1. **Target UDP Receiver**:
    - `cts.Cancel()` signals the asynchronous receive loop.
    - `udpClient.Close()` forcibly unblocks any pending `ReceiveAsync()` call.
-   - Socket handle 5005 is immediately freed and released to the Windows operating system.
+   - Socket handle for UDP/10050 is released to the Windows operating system.
 2. **Camera Manager**:
    - Frame timer is stopped and disposed.
    - OpenCV `VideoCapture.Release()` and `Dispose()` release native webcam DirectShow filters / FFMPEG pipelines.

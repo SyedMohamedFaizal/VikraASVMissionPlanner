@@ -1,131 +1,44 @@
-# 07 — UDP Diagnostics & Socket Conflict Post-Mortem
+# 07 — Target UDP Diagnostics
 
-## 1. Problem Statement
+## Configured endpoints
 
-During application launch from Visual Studio or after rapid application restarts, a modal Windows Forms popup appeared before the main application window opened:
+- Vikra binds explicitly to `192.168.56.2:10050`.
+- Vikra accepts detection datagrams only from `192.168.56.1:10050`.
+- Kamikaze binds `192.168.56.1:10050`; its startup `Hello` and normal detection datagrams currently go to `.2:10050`. `Communication.h` has an unused `.3` `receiverAddress` member; `sendDatagram()` hardcodes `.2` instead.
+- Vikra target commands go to `192.168.56.1:10050` from an OS-selected local UDP port.
 
-> **Popup Title**: `UDP Error`
-> **Message**: `Only one usage of each socket address (protocol/network address/port) is normally permitted.`
+The effective detection endpoints match. The unused `.3` member is a stale configuration value; the Kamikaze developer should align it with the hardcoded `.2` destination or have `sendDatagram()` use the configured member consistently. A `Hello` arriving at `.2` alone is not proof that detections were parsed.
 
-This error is the standard Windows Sockets error text for WinSock error code `10048` (`WSAEADDRINUSE`).
+Do not replace these addresses with `IPAddress.Any` for same-host testing: two processes on one Windows host need address-specific binds to coexist on the same port. For two-laptop operation, assign the secondary addresses to the appropriate interfaces and allow UDP/10050 through the host firewall.
 
----
+## Receiver startup and lifecycle
 
-## 2. Technical Investigation & Demonstrated Root Causes
+`Form1` starts the target receiver after the form is shown. The receiver checks that the configured local address exists before starting. A missing address leaves the receiver waiting and the startup timer retries. Socket bind errors and receive errors are sent to the receiver diagnostics and error events. The receive loop is asynchronous; cancellation closes the socket to unblock `ReceiveAsync`, and form shutdown stops/disposes the receiver.
 
-A systematic trace from `Program.cs` through `SplashScreen.cs` and `Form1.cs` confirmed the exact execution chain:
+To diagnose a bind issue, check the Vikra process and the exact endpoint, not just the port:
 
-### Root Cause 1: Parameterless Constructor Execution in Visual Studio WinForms Designer
-In Windows Forms, whenever a form (`Form1.cs`) is opened in the Visual Studio Designer, the Visual Studio design-time host process (`devenv.exe`) executes the parameterless `Form1()` constructor to render the design surface.
-- `Form1()` constructor contained an unconditional call to `StartTargetReceiver()`.
-- `StartTargetReceiver()` immediately executed `targetUdp = new UdpClient(5005);`.
-- Consequently, `devenv.exe` acquired an exclusive socket bind on UDP port `5005` inside Visual Studio.
-- When the developer clicked **Start** (F5), `VikraASVMissionPlanner.exe` was launched. When its `Form1()` constructor ran, calling `new UdpClient(5005)` failed immediately with `WSAEADDRINUSE` because Visual Studio was already holding the port!
-
-### Root Cause 2: Missing Shutdown Lifecycle & Lingering Process Sockets
-In the pre-existing code, `Form1` did not implement any `FormClosing`, `FormClosed`, or `Dispose` cleanup for the UDP receiver:
-- `targetUdp` was never closed or disposed.
-- The asynchronous receive loop (`await targetUdp.ReceiveAsync()`) had no cancellation mechanism and remained blocked on the socket.
-- If the application was closed and quickly restarted, or if background threads kept the previous process alive as a zombie process, port 5005 remained bound.
-
-### Root Cause 3: Timing and Display of the Error Popup
-In `SplashScreen.cs`, when the 1.8-second splash timer completed:
-```csharp
-private void Timer_Tick(object sender, EventArgs e)
-{
-    timer.Stop();
-    Hide(); // <-- Splash screen hidden here
-    using (Form1 mainForm = new Form1()) // <-- Form1 constructor runs here
-    {
-        mainForm.ShowDialog(this);
-    }
-    Close();
-}
+```powershell
+Get-NetUDPEndpoint -LocalPort 10050 | Select-Object LocalAddress,LocalPort,OwningProcess
 ```
-Because `SplashScreen.Hide()` was called before `new Form1()`, when `new UdpClient(5005)` threw in `Form1()` constructor, the catch block:
-```csharp
-catch (Exception ex)
-{
-    MessageBox.Show(ex.Message, "UDP Error");
-}
+
+Expected Vikra endpoint: `192.168.56.2:10050`. Confirm the owning PID before stopping any process. Do not change ports or add firewall rules as a first response.
+
+## Datagram diagnostics
+
+The receiver reports packet sender, byte length, raw UTF-8 text, parse success/rejection, and socket lifecycle/errors. A valid Kamikaze detection is framed as:
+
+```text
+#,640,480,320,240,100,80,/n
 ```
-displayed a blocking modal dialog on the screen before `mainForm.ShowDialog(this)` could even be called. To the user, the splash screen vanished and an error dialog appeared in an empty window.
 
----
+The trailer is literal `/n`. `Hello` is a startup datagram and is intentionally rejected. A valid packet must pass configured sender validation, 256-byte limit, exact framing/field count, invariant integer parsing, positive dimensions, and source-frame bounds. Rejected datagrams do not create targets.
 
-## 3. Implemented Solution & Architectural Fix
+Run the loopback UDP and parser cases in `VikraASVMissionPlanner.Tests`. For a same-laptop mock integration test, use a synthetic sender bound specifically to `192.168.56.1:10050` and send to `192.168.56.2:10050`; ensure no other sender owns that source endpoint.
 
-The UDP reception subsystem was refactored with the following architectural safeguards:
+## Reverse command diagnostics
 
-### 1. Dedicated Service (`Services/TargetUdpReceiver.cs`)
-All UDP socket handling was extracted out of `Form1.cs` into `TargetUdpReceiver`:
-- **Port**: `5005` (UDP)
-- **Local Address**: `0.0.0.0:5005` (`IPAddress.Any`)
-- **Single-Listener Guard**: Thread-safe lock (`syncRoot`) ensures calling `Start()` when already running is an immediate no-op.
-- **Cancellation**: Integrated with `CancellationTokenSource`. Token cancellation unblocks `ReceiveAsync()` cleanly.
+Lock selection sends the selected bounding-box center as `x,y` to `192.168.56.1:10050`. The UI may show SENT only after the local socket send succeeds. Kamikaze currently has no acknowledgement protocol, so do not interpret SENT as received, accepted, or locked. There is no supported safe unlock command. Refer to [KAMIKAZE_INTEGRATION_HANDOFF.md](KAMIKAZE_INTEGRATION_HANDOFF.md) before testing against the peer.
 
-### 2. Design-Time Execution Guard (`Form1.cs`)
-```csharp
-private void StartTargetReceiver()
-{
-    if (LicenseManager.UsageMode == LicenseUsageMode.Designtime || DesignMode)
-        return;
-    ...
-}
-```
-Visual Studio's `devenv.exe` will never bind port 5005 when opening `Form1.cs` in the designer.
+## Limits
 
-### 3. Graceful, Non-Blocking Socket Conflict Handling
-Instead of throwing a blocking modal `MessageBox.Show` before the main form is displayed:
-```csharp
-catch (SocketException ex)
-{
-    IsRunning = false;
-    udpClient?.Close();
-    udpClient = null;
-
-    string errorDetail = ex.SocketErrorCode == SocketError.AddressAlreadyInUse
-        ? $"Port {Port} is already in use by another process or application instance. Target detection reception is paused."
-        : $"Socket error on port {Port}: {ex.Message}";
-
-    LogDiagnostic($"[UDP_ERROR] {errorDetail} (ErrorCode: {ex.ErrorCode})");
-    ErrorOccurred?.Invoke(this, ex);
-}
-```
-When port 5005 is occupied by an external process:
-- The error is logged to debug output.
-- The UI status label updates gracefully: `"TARGET DATA RECEIVER ERROR: Port 5005 is already in use by another application..."`.
-- **The application continues to launch normally without crashing or displaying modal popups.**
-
-### 4. Deterministic Shutdown in `OnFormClosing`
-```csharp
-protected override void OnFormClosing(FormClosingEventArgs e)
-{
-    try
-    {
-        targetUdpReceiver?.Stop();
-        targetUdpReceiver?.Dispose();
-        targetUdpReceiver = null;
-    }
-    catch { }
-    ...
-    base.OnFormClosing(e);
-}
-```
-Closing the window immediately closes the socket and unbinds port 5005.
-
----
-
-## 4. Verification Evidence
-
-### Test 1: Normal Launch
-- Launch `VikraASVMissionPlanner.exe` with port 5005 available.
-- Outcome: Starts cleanly, splash screen displays, Form1 opens with PID active, 0 errors.
-
-### Test 2: Port Conflict Simulation
-- In PowerShell, an independent process bound UDP port 5005:
-  ```powershell
-  $testUdp = New-Object System.Net.Sockets.UdpClient(5005)
-  ```
-- `VikraASVMissionPlanner.exe` was launched while port 5005 was held.
-- **Result**: The application launched smoothly, no popup appeared, splash screen transitioned to Form1, and the target panel reported the status gracefully.
+UDP provides no delivery guarantee, retransmission, connection state, or peer-disconnect notification. Vikra prunes targets after three seconds without updates; this is a target freshness policy, not a UDP timeout or command acknowledgement timeout. No real hardware test is implied by the synthetic tests.

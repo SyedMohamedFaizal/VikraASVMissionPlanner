@@ -1,128 +1,49 @@
-# 09 — Testing & Troubleshooting Guide
+# 09 — Testing & Troubleshooting
 
-This document outlines practical testing strategies for Vikra ASV Mission Planner, categorizing test procedures based on required hardware and providing automated verification scripts.
+This guide records the current verification scope. A successful build or synthetic test does not establish live Kamikaze or vehicle integration.
 
----
+## Automated verification
 
-## 1. Test Verification Matrix
-
-Every feature in the application is tracked by its verification level:
-
-| Feature / Component | Verification Level | Verification Evidence |
-| :--- | :--- | :--- |
-| **Debug\|x64 Build** | Build Verified | MSBuild completed with 0 errors. Output binary produced. |
-| **Splash Screen Transition** | Simulated / Manual Test | Verified process start, 1.8s timer completion, and main window display. |
-| **UDP Socket Conflict Guard** | Automated Test | Simulated port 5005 occupancy with PowerShell UdpClient. Form1 launched cleanly with 0 popups. |
-| **UDP Packet Parsing** | Automated Test | Reflection unit test verified valid CSV parsing and rejection of malformed tokens. |
-| **Target IoU & State Tracking** | Automated Test | Reflection unit test verified IoU track updates vs. new track additions. |
-| **Stale Target Pruning** | Automated Test | Reflection unit test verified 50ms simulated timeout pruned unobserved targets. |
-| **Synthetic Target UI Mode** | Simulated / Manual Test | Verified `BtnTestTarget_Click` generates visible bounding boxes on target canvas. |
-| **Target Overlay Math** | Automated Test | Letterbox aspect-ratio scaling verified across different client rectangle ratios. |
-| **Kinematic Simulation Mode** | Simulated / Manual Test | Verified 10Hz physics loop moves boat marker along waypoints. |
-| **Circular Survey Interruption**| Static / Code Inspection | Verified dynamic exit calculation and burst line insertion on target lock. |
-| **OpenCV Camera Pipeline** | Not Tested (Hardware) | Physical webcam / RTSP stream unavailable in headless test environment. Code path verified. |
-| **Pixhawk MAVLink Telemetry** | Not Tested (Hardware) | Physical Pixhawk serial tether unavailable in headless test environment. Code path verified. |
-| **MOOS Integration** | Not Tested | MOOSDB server unavailable; stub class intact. |
-
----
-
-## 2. Software-Only Automated Test Suite
-
-A lightweight PowerShell test harness can be executed directly against the compiled executable to verify core algorithms without running the GUI.
+Build and execute the existing Windows test project from the repository root:
 
 ```powershell
-# ==========================================================
-# Automated Unit Test Harness for Vikra ASV Mission Planner
-# ==========================================================
-
-$binPath = "D:\Projects\VikraASVMissionPlanner\VikraASVMissionPlanner\bin\x64\Debug\VikraASVMissionPlanner.exe"
-$bytes = [System.IO.File]::ReadAllBytes($binPath)
-$asm = [System.Reflection.Assembly]::Load($bytes)
-
-# Test 1: UDP CSV Parser
-$receiverType = $asm.GetType("VikraASVMissionPlanner.Services.TargetUdpReceiver")
-$parseMethod = $receiverType.GetMethod("ParseTargetMessage", [System.Reflection.BindingFlags]"Public,Static")
-
-$tValid = $parseMethod.Invoke($null, @("100, 200, 15, 25, 60, 80"))
-if ($tValid.PixelX -eq 100 -and $tValid.Width -eq 60) {
-    Write-Host "[PASS] Test 1: Valid CSV packet parsed correctly." -ForegroundColor Green
-} else {
-    Write-Host "[FAIL] Test 1: Valid CSV packet parsing failed." -ForegroundColor Red
-}
-
-$tInvalid = $parseMethod.Invoke($null, @("invalid,data,test"))
-if ($tInvalid -eq $null) {
-    Write-Host "[PASS] Test 2: Malformed packet rejected safely." -ForegroundColor Green
-} else {
-    Write-Host "[FAIL] Test 2: Malformed packet was not rejected." -ForegroundColor Red
-}
-
-# Test 2: TargetTracker IoU & Tracking
-$trackerType = $asm.GetType("VikraASVMissionPlanner.Managers.TargetTracker")
-$tracker = [System.Activator]::CreateInstance($trackerType)
-$processMethod = $trackerType.GetMethod("ProcessIncomingTarget")
-$ep = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 5005)
-
-$res1 = $processMethod.Invoke($tracker, [object[]]@($tValid, $ep.PSObject.BaseObject))
-$tJitter = $parseMethod.Invoke($null, @("102, 201, 15, 25, 60, 80"))
-$res2 = $processMethod.Invoke($tracker, [object[]]@($tJitter, $ep.PSObject.BaseObject))
-
-if ($tracker.Targets.Count -eq 1 -and $res2.PixelX -eq 102) {
-    Write-Host "[PASS] Test 3: IoU tracker matched and updated existing target." -ForegroundColor Green
-} else {
-    Write-Host "[FAIL] Test 3: IoU tracker failed to match target." -ForegroundColor Red
-}
-
-# Test 3: Target Pruning on Stale Timeout
-$tracker.StaleTimeout = [System.TimeSpan]::FromMilliseconds(50)
-Start-Sleep -Milliseconds 70
-$trackerType.GetMethod("PruneStaleTargets").Invoke($tracker, $null)
-
-if ($tracker.Targets.Count -eq 0) {
-    Write-Host "[PASS] Test 4: Stale targets pruned correctly after timeout." -ForegroundColor Green
-} else {
-    Write-Host "[FAIL] Test 4: Stale targets were not pruned." -ForegroundColor Red
-}
+MSBuild .\VikraASVMissionPlanner.Tests\VikraASVMissionPlanner.Tests.csproj /t:Build /p:Configuration=Debug /p:Platform=AnyCPU
+.\VikraASVMissionPlanner.Tests\bin\Debug\VikraASVMissionPlanner.Tests.exe
 ```
 
----
+The suite covers receiver startup failure/retry, Kamikaze framed-payload parsing and rejection cases, synthetic loopback UDP reception, target tracking, Zoom/letterbox overlay mapping and hit-testing, outgoing coordinate serialization, and sending to a mock UDP endpoint. The latest recorded run passed **7/7 test groups and 69/69 assertions**. This is automated/synthetic evidence; it does not inspect the live WinForms UI or run Kamikaze.
 
-## 3. Hardware Test Procedures (When Hardware is Available)
+## Verified scope and limitations
 
-### 3.1 Testing with Physical USB Webcam
-1. Plug in USB camera to PC.
-2. In Vikra ASV Mission Planner, navigate to **Data** page.
-3. Click **Webcam** button.
-4. Verify:
-   - Status changes to `Connected`.
-   - Live video displays in the camera viewport.
-   - Output log displays: `[CAMERA_DIAGNOSTIC] Resolution: <width>x<height>`.
-5. Click **Webcam** again to disconnect; verify camera unbinds cleanly.
+| Component | Evidence | Not established |
+| --- | --- | --- |
+| Vikra build | Debug AnyCPU MSBuild succeeded | Hardware or peer compatibility at runtime |
+| UDP parser/receiver | Automated parser and loopback UDP tests | Live two-laptop delivery |
+| Target tracker | Automated matching and stale-pruning tests | Stable cross-application identity; the wire format has no target ID |
+| Overlay geometry | Automated Zoom/letterbox transform and hit-testing tests | Runtime visual inspection of every display size |
+| Coordinate command | Serialization and mock-endpoint UDP tests | Kamikaze acceptance or target-lock application |
+| Kamikaze protocol | Read-only source inspection | Kamikaze build, execution, or live exchange |
+| Camera/MAVLink/MOOS | Not part of this synthetic suite | Physical camera, Pixhawk, or MOOS operation |
 
-### 3.2 Testing with Pixhawk Autopilot
-1. Connect Pixhawk via USB or Telemetry Radio (SiK / RFD900).
-2. Note the virtual COM port assigned in Windows Device Manager (e.g. `COM4`).
-3. In Vikra ASV Mission Planner, click **CONNECT** in the top header.
-4. Verify:
-   - System auto-detects COM port and connects at 115200 baud.
-   - Header status chips show `READY` and battery voltage.
-   - Moving the physical Pixhawk updates artificial horizon HUD attitude (`Roll`, `Pitch`, `Yaw`).
-5. Create a 3-point mission and click **UPLOAD MISSION**.
-6. Verify Pixhawk buzzer beeps or Mission Planner logs confirmation ACK.
+Kamikaze’s current detection datagram is `#,frameWidth,frameHeight,x,y,width,height,/n`; `/n` is literal framing. The source emits individual detection datagrams. `Hello` is a separate startup message. Both `Hello` and detection sends currently target `.2:10050`; the `.3` `receiverAddress` member in `Communication.h` is unused by the hardcoded `sendDatagram()` implementation. Vikra binds `192.168.56.2:10050` and validates sender `192.168.56.1:10050`. See [06 — Data Flows and Kamikaze UDP Protocol](06_DATA_FLOWS_AND_COMMUNICATION.md) for details.
 
-### 3.3 Testing with Real UDP Target Detector (e.g. YOLO Python script)
-Run a synthetic Python emitter:
+## Safe synthetic UDP check
+
+Use only a mock sender in an isolated simulation environment. Do not connect this test to vehicle actuators. The mock must be able to bind `192.168.56.1:10050`; Vikra must be listening at `192.168.56.2:10050`. It sends one documented synthetic rectangle:
+
 ```python
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-while True:
-    payload = "320, 240, 15, 25, 120, 90"
-    sock.sendto(payload.encode('utf-8'), ("127.0.0.1", 5005))
-    time.sleep(0.1)
+import socket
+
+sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sender.bind(("192.168.56.1", 10050))
+sender.sendto(b"#,640,480,320,240,100,80,/n", ("192.168.56.2", 10050))
+sender.close()
 ```
-1. In Vikra ASV Mission Planner, navigate to **Target Mode**.
-2. Verify:
-   - Red target rectangle appears on camera display around $(320, 240)$.
-   - `RECEIVED TARGET DATA` label populates with sender IP and coordinates.
-   - Double-clicking the box turns it Lime Green (`SELECTED`).
-   - Clicking **LOCK TARGET** displays confirmation and sends lock datagram.
+
+Confirm reception from Vikra diagnostics and the rectangle in Target Mode. Click the rendered rectangle once to check selection highlighting and the selected-target information. These runtime UI observations must be performed and reported separately; they are not implied by the automated tests. A target command is `x,y` (selected rectangle center) sent to `192.168.56.1:10050`. A successful local send is only **SENT**; Kamikaze defines no ACK/rejection response and its parsed lock signal is not connected to the video stream lock operation. Do not report target lock confirmation.
+
+This same-subnet/synthetic test does not prove two-laptop operation. Verify the assigned `.1` and `.2` addresses, exact socket endpoints, diagnostics, and mock-peer receipt in a separate controlled test. The integration handoff lists the peer-side work required before testing commands against Kamikaze.
+
+## Existing hardware checks
+
+Camera, Pixhawk/MAVLink, and MOOS checks require their respective systems and are outside the automated synthetic suite. Execute them only in the appropriate controlled environment, following their normal operating procedures. No physical hardware result is claimed by this guide.

@@ -62,6 +62,8 @@ To add a new primary view (e.g., `DiagnosticsPage`):
 
 ## 3. Extending Target Detection Data
 
+The current Kamikaze wire format is fixed to the framed detection documented in [06 — Data Flows and Kamikaze UDP Protocol](06_DATA_FLOWS_AND_COMMUNICATION.md). Do not add fields to Vikra's parser alone; coordinate any protocol extension with the Kamikaze developer and update both sides and their tests.
+
 To ingest additional edge detection fields (e.g., target classification label or confidence score):
 
 1. **Update `TargetData.cs`**:
@@ -69,8 +71,8 @@ To ingest additional edge detection fields (e.g., target classification label or
    public string Label { get; set; } = "Unknown";
    public float Confidence { get; set; } = 1.0f;
    ```
-2. **Update CSV Parser in `Services/TargetUdpReceiver.cs`**:
-   Modify `ParseTargetMessage`:
+2. **Update the parser in `Services/TargetUdpReceiver.cs` only as part of a coordinated protocol change**:
+   Extend `TryParseTargetMessage` to support the newly agreed framing and validation. The prior example of adding arbitrary CSV label/confidence fields does not describe the current protocol and must not be used as-is.
    ```csharp
    // If payload contains 8 tokens: px, py, xc, yc, w, h, label, confidence
    if (parts.Length >= 8)
@@ -91,8 +93,8 @@ To ingest additional edge detection fields (e.g., target classification label or
 
 ## 4. Safely Modifying Communication Endpoints
 
-- Target Data UDP Port is defined in `TargetUdpReceiver(int port = 5005)`.
-- Target Lock UDP Destination is defined in `TargetTracker.SendLockCommandAsync(target, host, port = 5006)`.
+- Target Data UDP Port defaults to `10050` in `Services/TargetUdpReceiver.cs`; the form binds the configured local interface address `192.168.56.2` and validates sender `192.168.56.1:10050`.
+- Target coordinate commands are sent to the configured `192.168.56.1:10050` endpoint through `Services/TargetCoordinateCommandSender.cs`.
 - If ports must be made configurable via GUI, expose properties in `AppSettings.cs` and connect them to `SettingsForm.cs`.
 
 ---

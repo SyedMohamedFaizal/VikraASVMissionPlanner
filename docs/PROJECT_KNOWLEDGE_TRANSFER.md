@@ -2,6 +2,8 @@
 
 > **Primary Purpose**: This document serves as the authoritative, encyclopedic reference for ChatGPT (or any technical tutor/senior engineer) to teach a software developer the Vikra ASV Mission Planner project from **A to Z**. It covers every class, method, data flow, mathematical algorithm, hardware protocol, and known limitation verified directly against the codebase.
 
+> **Target UDP correction (current source audit)**: Later sections in this older transfer document that describe UDP port 5005/5006, wildcard binding, six-field-only detection CSV, `LOCK,...`/`UNLOCK` commands, or acknowledged target locking are stale. For actual endpoints, framed detections, the `x,y` command, and Kamikaze-side gaps, use [06_DATA_FLOWS_AND_COMMUNICATION.md](06_DATA_FLOWS_AND_COMMUNICATION.md) and [KAMIKAZE_INTEGRATION_HANDOFF.md](KAMIKAZE_INTEGRATION_HANDOFF.md).
+
 ---
 
 ## 1. Project Identity & Purpose

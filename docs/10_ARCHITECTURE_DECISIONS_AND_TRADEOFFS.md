@@ -2,6 +2,8 @@
 
 This document records the architectural decisions made during development and refactoring, explaining the operational rationale, considered alternatives, and technical tradeoffs.
 
+> **Historical note:** Decision 1 below describes the earlier 5005-era implementation. The current binding and wire protocol are `192.168.56.2:10050` and the Kamikaze framed message; use [06 — Data Flows and Kamikaze UDP Protocol](06_DATA_FLOWS_AND_COMMUNICATION.md) as the current specification.
+
 ---
 
 ## Decision 1: Dedicated UDP Service vs. In-Form Socket Listener

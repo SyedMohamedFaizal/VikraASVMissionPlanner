@@ -79,7 +79,7 @@ This document provides an exhaustive breakdown of every operational module in Vi
   - UI Viewport: `Form1.cs` (`BuildTargetModePage`, `lblTargetData`, `btnLockTarget`)
 - **Key Capabilities**:
   1. **UDP Packet Ingestion**:
-     - Listens on port 5005 for CSV datagrams: `PixelX, PixelY, XCoord, YCoord, Width, Height`.
+     - Listens on `192.168.56.2:10050` for Kamikaze framed pixel datagrams; see the protocol specification in `06_DATA_FLOWS_AND_COMMUNICATION.md`.
      - Non-blocking socket loop with CancellationToken support.
   2. **IoU & Distance Target Matching (`TargetTracker`)**:
      - Size ratio check: $0.5 \le w_1/w_2 \le 2.0$ and $0.5 \le h_1/h_2 \le 2.0$.
@@ -88,10 +88,10 @@ This document provides an exhaustive breakdown of every operational module in Vi
      - Hierarchical matching: matches existing target if $IoU \ge 0.25$ or $normDistSq \le 0.36$.
   3. **Stale Target Pruning**:
      - Targets unobserved for $>3$ seconds are automatically pruned from the track list.
-  4. **Target Lock & Survey Breakoff**:
-     - Operator double-clicks a target box to select it.
-     - Clicking **LOCK TARGET** sends `LOCK,px,py,xc,yc,w,h` over UDP to the sender endpoint on port 5006.
-     - If the ASV is currently executing a circular survey, it computes the nearest tangent exit point and dynamically inserts a high-speed **Burst** stage heading directly towards the target.
+  4. **Target Selection & Coordinate Command**:
+     - Operator clicks a target box to select it.
+     - Clicking **LOCK TARGET** sends the selected box center as `x,y` to Kamikaze at `192.168.56.1:10050`. SENT does not mean acknowledged or locked.
+     - Current Kamikaze source does not connect its emitted lock signal to the video streamer lock setter and has no acknowledgement. Vikra therefore treats its result as SENT only; confirmed lock and survey breakoff are not part of the verified integration path.
 
 ---
 

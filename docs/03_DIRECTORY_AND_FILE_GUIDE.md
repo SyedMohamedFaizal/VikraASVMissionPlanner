@@ -129,9 +129,9 @@ D:\Projects\VikraASVMissionPlanner\VikraASVMissionPlanner\
 #### `Services/TargetUdpReceiver.cs`
 - **Class**: `TargetUdpReceiver : IDisposable`
 - **Classification**: Communication / Networking
-- **Responsibility**: Dedicated listener on UDP port 5005. Designed with single-bind ownership, non-blocking socket error handling, design-time execution checks, cancellation tokens, and CSV parsing (`px,py,xc,yc,w,h`).
-- **Key Methods**: `Start()`, `Stop()`, `ReceiveLoopAsync()`, `ParseTargetMessage()`, `Dispose()`
-- **Inputs/Outputs**: UDP datagrams on port 5005 → `TargetDataReceivedEventArgs`.
+- **Responsibility**: Dedicated listener on UDP `192.168.56.2:10050`, with expected-peer validation, cancellation-aware reception, and Kamikaze framed-payload parsing.
+- **Key Methods**: `Start()`, `Stop()`, `ReceiveLoopAsync()`, `TryParseTargetMessage()`, `Dispose()`
+- **Inputs/Outputs**: Valid UDP detections on port 10050 → `TargetDataReceivedEventArgs`.
 - **Dependencies**: `System.Net.Sockets`, `TargetData.cs`
 
 #### `Services/CameraManager.cs`

@@ -15,10 +15,11 @@ This documentation provides complete architectural guides, source inventories, d
 | [03. Directory & File Guide](03_DIRECTORY_AND_FILE_GUIDE.md) | Comprehensive source inventory, class responsibilities, dependencies, and roles. |
 | [04. Startup & Lifecycle](04_APPLICATION_STARTUP_AND_LIFECYCLE.md) | Boot sequence (`Program.cs` → `SplashScreen` → `Form1`), lifecycle events, and clean disposal. |
 | [05. Modules & Features](05_MODULES_AND_FEATURES.md) | Deep dive into Mission Planning, Simulation, Target Mode, OpenCV Camera, MAVLink, and Telemetry. |
-| [06. Data Flows & Communication](06_DATA_FLOWS_AND_COMMUNICATION.md) | UDP packet protocol, MAVLink serial commands, OpenCV frame pipeline, and coordinate conversions. |
-| [07. UDP Diagnostics & Socket Conflict](07_UDP_DIAGNOSTICS.md) | Full post-mortem and resolution of the WSAEADDRINUSE (port 5005) conflict and listener lifecycle. |
+| [06. Data Flows & Communication](06_DATA_FLOWS_AND_COMMUNICATION.md) | Current Kamikaze UDP detection format, Vikra receive pipeline, coordinate command, and peer-side limitations. |
+| [07. UDP Diagnostics & Socket Conflict](07_UDP_DIAGNOSTICS.md) | Current UDP endpoints, receiver lifecycle, packet validation, and simulation diagnostics. |
+| [Kamikaze Integration Handoff](KAMIKAZE_INTEGRATION_HANDOFF.md) | Verified peer source findings, protocol compatibility, required changes, and safe simulation steps. |
 | [08. Build, Run & Configuration](08_BUILD_RUN_AND_CONFIGURATION.md) | Toolchain, MSBuild commands, x64 configuration, dependency resolution, and runtime environment. |
-| [09. Testing & Troubleshooting](09_TESTING_AND_TROUBLESHOOTING.md) | Unit testing, simulated telemetry, synthetic target verification, camera loops, and error triage. |
+| [09. Testing & Troubleshooting](09_TESTING_AND_TROUBLESHOOTING.md) | Automated parser/network tests, safe synthetic UDP procedure, and verification limits. |
 | [10. Architecture Decisions & Tradeoffs](10_ARCHITECTURE_DECISIONS_AND_TRADEOFFS.md) | Technical rationale for modular refactoring, winforms patterns, thread safety, and decoupling. |
 | [11. Developer Maintenance Guide](11_DEVELOPER_MAINTENANCE_GUIDE.md) | Practical how-to guide for adding stages, custom UDP commands, new controls, and telemetry panels. |
 | [12. Known Limitations & Roadmap](12_KNOWN_LIMITATIONS_AND_ROADMAP.md) | Current architectural debt, unverified hardware integrations, and prioritized roadmap. |
@@ -28,6 +29,8 @@ This documentation provides complete architectural guides, source inventories, d
 ---
 
 ## Quick Start & Verification
+
+For target UDP protocol details, use the current [data-flow specification](06_DATA_FLOWS_AND_COMMUNICATION.md) and [Kamikaze handoff](KAMIKAZE_INTEGRATION_HANDOFF.md). They supersede older knowledge-transfer notes where UDP details conflict.
 
 ### Prerequisites
 - **Operating System**: Windows 10/11 (64-bit)

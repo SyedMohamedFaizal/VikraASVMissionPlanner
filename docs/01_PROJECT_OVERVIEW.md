@@ -63,8 +63,8 @@ To ensure absolute engineering clarity, every capability in this codebase is cla
 | **Linear Survey Generation** | Implemented & Verified | `Form1.cs` (`GenerateLinearSurvey`) | Bounding-box strip slicing, polygon boundary clipping, spacing configuration. |
 | **Circular Survey Generation** | Implemented & Verified | `Form1.cs` (`GenerateCircularSurvey`) | Radius calculation, angular discretization, multi-revolution continuous tracking. |
 | **Survey Route Optimization** | Implemented & Verified | `Managers/MissionRouteOptimizer.cs` | Lawnmower reversal based on entry/exit transition cost calculation. |
-| **Dynamic Survey Interruption**| Implemented & Verified | `Form1.cs` (`BtnLockTarget_Click`) | Tangent exit calculation, survey breakoff, burst line insertion to target. |
-| **Target UDP Reception** | Implemented & Verified | `Services/TargetUdpReceiver.cs` | Receives CSV packets on UDP 5005, graceful non-blocking socket handling. |
+| **Dynamic Survey Interruption**| Not verified for target lock | `Form1.cs`, Kamikaze peer required | Vikra command transmission is not an acknowledgement; Kamikaze lock application is not wired in the inspected source. |
+| **Target UDP Reception** | Implemented & Synthetic-Tested | `Services/TargetUdpReceiver.cs` | Receives Kamikaze framed pixel detections on `192.168.56.2:10050`; live peer/hardware integration is not implied. |
 | **Target IoU & State Tracker** | Implemented & Verified | `Managers/TargetTracker.cs` | IoU overlap math, normalized center distance matching, 3-second stale pruning. |
 | **Target Overlay Rendering** | Implemented & Verified | `UI/TargetOverlayRenderer.cs` | Aspect ratio scaling, letterbox offset math, bounding box and label rendering. |
 | **Synthetic Target Testing** | Implemented & Verified | `Form1.cs` (`BtnTestTarget_Click`) | Generates simulated target bounding boxes for UI verification without vision hardware. |
