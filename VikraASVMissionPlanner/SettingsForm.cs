@@ -30,14 +30,98 @@ namespace VikraASVMissionPlanner
         private Label lblVersion;
         private Label lblBuildInfo;
         private Button btnResetSettings;
+        private TabControl tabSettings;
 
         public AppSettings Settings { get; private set; }
-        public SettingsForm()
+        private readonly ThemeColors themeColors;
+
+        public SettingsForm() : this(new AppSettings(), ThemeColors.CreateDark())
         {
+        }
+
+        internal SettingsForm(AppSettings settings, ThemeColors theme)
+        {
+            themeColors = theme ?? ThemeColors.CreateDark();
             InitializeComponent();
             BuildUi();
-
+            PopulateSettings(settings ?? new AppSettings());
+            ApplyTheme(themeColors);
         }
+
+        private void PopulateSettings(AppSettings settings)
+        {
+            cmbTheme.SelectedItem = string.Equals(settings.Theme, "Light", StringComparison.OrdinalIgnoreCase) ? "Light" : "Dark";
+            cmbStartup.SelectedItem = settings.StartupPage;
+            if (cmbStartup.SelectedIndex < 0) cmbStartup.SelectedItem = "Mission";
+            chkAutoConnect.Checked = settings.AutoConnectPixhawk;
+            chkAutoTelemetry.Checked = settings.AutoStartTelemetry;
+            cmbRefreshRate.SelectedItem = settings.TelemetryRefreshRate + " ms";
+            if (cmbRefreshRate.SelectedIndex < 0) cmbRefreshRate.SelectedIndex = 0;
+            chkAutoCamera.Checked = settings.AutoStartCamera;
+            chkSaveSnapshots.Checked = settings.SaveSnapshots;
+        }
+
+        private void ApplyTheme(ThemeColors theme)
+        {
+            BackColor = theme.AppBackground;
+            ForeColor = theme.TextPrimary;
+            ApplyThemeToChildren(this, theme);
+        }
+
+        private static void ApplyThemeToChildren(Control parent, ThemeColors theme)
+        {
+            foreach (Control control in parent.Controls)
+            {
+                if (control is TabPage)
+                    control.BackColor = theme.PanelBackground;
+                else if (control is TabControl || control is Panel)
+                    control.BackColor = theme.PanelAlt;
+
+                if (control is Label || control is CheckBox || control is RadioButton)
+                    control.ForeColor = theme.TextPrimary;
+                if (control is ComboBox || control is TextBox)
+                {
+                    control.BackColor = theme.PanelBackground;
+                    control.ForeColor = theme.TextPrimary;
+                    if (control is ComboBox comboBox)
+                        comboBox.FlatStyle = FlatStyle.Flat;
+                }
+                if (control is CheckBox checkBox)
+                {
+                    checkBox.BackColor = theme.PanelAlt;
+                    checkBox.FlatStyle = FlatStyle.Flat;
+                }
+                if (control is Button button)
+                {
+                    bool primary = string.Equals(button.Text, "Save", StringComparison.OrdinalIgnoreCase);
+                    button.BackColor = primary ? theme.AccentBlue : theme.PanelBackground;
+                    button.ForeColor = primary ? Color.White : theme.TextPrimary;
+                    button.FlatStyle = FlatStyle.Flat;
+                    button.FlatAppearance.BorderColor = theme.Border;
+                    button.FlatAppearance.BorderSize = 1;
+                    button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(button.BackColor);
+                    button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(button.BackColor);
+                }
+                ApplyThemeToChildren(control, theme);
+            }
+        }
+
+        private void TabSettings_DrawItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= tabSettings.TabPages.Count)
+                return;
+
+            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            Color background = selected ? themeColors.PanelBackground : themeColors.PanelAlt;
+            using (SolidBrush brush = new SolidBrush(background))
+                e.Graphics.FillRectangle(brush, e.Bounds);
+            using (Pen pen = new Pen(themeColors.Border))
+                e.Graphics.DrawRectangle(pen, e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, e.Bounds.Height - 1);
+            TextRenderer.DrawText(e.Graphics, tabSettings.TabPages[e.Index].Text, tabSettings.Font,
+                e.Bounds, themeColors.TextPrimary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        }
+
         private void BuildUi()
         {
             Text = "Vikra ASV Settings";
@@ -53,12 +137,16 @@ namespace VikraASVMissionPlanner
 
             ForeColor = Color.White;
 
-            TabControl tabSettings =
+            tabSettings =
     new TabControl
     {
         Dock = DockStyle.Fill,
-        Font = new Font("Segoe UI", 10, FontStyle.Bold)
+        Font = new Font("Segoe UI", 9, FontStyle.Bold),
+        DrawMode = TabDrawMode.OwnerDrawFixed,
+        SizeMode = TabSizeMode.Fixed,
+        ItemSize = new Size(86, 26)
     };
+            tabSettings.DrawItem += TabSettings_DrawItem;
 
             Panel footerPanel =
                 new Panel

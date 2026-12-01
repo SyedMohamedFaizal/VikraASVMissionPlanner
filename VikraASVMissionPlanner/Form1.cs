@@ -13,6 +13,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading.Tasks;
@@ -21,6 +22,8 @@ using System.Xml;
 using VikraASVMissionPlanner.Managers;
 using VikraASVMissionPlanner.Models;
 using VikraASVMissionPlanner.Services;
+using VikraASVMissionPlanner.UI;
+using System.ComponentModel;
 //using LibVLCSharp.Shared;
 //using LibVLCSharp.WinForms;
 namespace VikraASVMissionPlanner
@@ -69,8 +72,6 @@ namespace VikraASVMissionPlanner
             new List<MissionPoint>();
 
         private bool runtimeTargetLocked = false;
-        private int runtimeTargetX = 0;
-        private int runtimeTargetY = 0;
 
         private int currentTargetIndex = 0;
 
@@ -123,26 +124,42 @@ namespace VikraASVMissionPlanner
         private Panel cameraPlaceholderPanel;
         private PictureBox cameraPictureBox;
         private PictureBox targetCameraPictureBox;
-        private System.Net.Sockets.UdpClient targetUdp;
+
+        private Panel targetSidebarPanel;
+        private Panel targetDataPanel;
+        private Panel targetHeaderPanel;
+        private Panel targetActionsPanel;
+        private TableLayoutPanel targetActionGrid;
+        private Label lblTargetData;
+        private TargetUdpReceiver targetUdpReceiver;
+        private Timer targetReceiverRetryTimer;
+        private Timer targetStaleTimer;
+        private readonly TargetCoordinateCommandSender targetCommandSender =
+            new TargetCoordinateCommandSender(TargetCoordinateCommandSender.CreateDefaultEndpoint());
+        private readonly TargetTracker targetTracker = new TargetTracker();
         private List<TargetData> targets =
     new List<TargetData>();
 
         private TargetData selectedTarget;
         private System.Net.IPEndPoint
     lastSenderEndpoint;
-        private Button btnTestTarget;
         private Button btnLockTarget;
         private Button btnUnlockTarget;
         private Button btnClearTargets;
+        private ToolTip targetModeToolTip;
+        private bool targetCommandSent;
         private TextBox txtRtspUrl;
         private Button btnConnectRtsp;
         private Button btnUseWebcam;
         private Label lblCameraStatus;
-        private OpenCvSharp.VideoCapture webcamCapture;
-        private System.Windows.Forms.Timer webcamTimer;
-        private OpenCvSharp.Mat webcamFrame;
-        private bool isRtspMode = false;
-        private string rtspUrl = "";
+        private readonly CameraManager cameraManager = new CameraManager();
+        private readonly object cameraFrameSync = new object();
+        private Bitmap pendingCameraFrame;
+        private Bitmap pendingTargetFrame;
+        private bool isCameraFrameRenderQueued;
+        private long cameraFrameGeneration;
+        private long pendingFrameGeneration;
+        private volatile bool isCameraShuttingDown;
         private bool rtspConnected = false;
         private bool webcamConnected = false;
         //private LibVLC _libVlc;
@@ -228,8 +245,8 @@ namespace VikraASVMissionPlanner
     new AppSettings();
         private Button btnConnect;
 
-        private const string SettingsFile =
-            "settings.json";
+        private static readonly string SettingsFile =
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json");
 
         private enum AppPage
         {
@@ -269,17 +286,47 @@ namespace VikraASVMissionPlanner
             RefreshWaypointGrid();
             RefreshMissionSummary();
             RefreshMapFromMission();
-            StartTargetReceiver();
-
             LoadSettings();
+            ApplyTheme();
             this.Shown += (s, e) =>
             {
+                StartTargetReceiver();
+                StartTargetStaleTimer();
+
                 if (currentSettings != null &&
                     currentSettings.AutoConnectPixhawk)
                 {
                     btnConnect.PerformClick();
                 }
             };
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            isCameraShuttingDown = true;
+
+            try
+            {
+                targetReceiverRetryTimer?.Stop();
+                targetReceiverRetryTimer?.Dispose();
+                targetReceiverRetryTimer = null;
+                targetStaleTimer?.Stop();
+                targetStaleTimer?.Dispose();
+                targetStaleTimer = null;
+                targetUdpReceiver?.Stop();
+                targetUdpReceiver?.Dispose();
+                targetUdpReceiver = null;
+            }
+            catch { }
+
+            try
+            {
+                StopCamera();
+                cameraManager?.Dispose();
+            }
+            catch { }
+
+            base.OnFormClosing(e);
         }
         
 
@@ -302,7 +349,7 @@ namespace VikraASVMissionPlanner
             //this.Icon = new Icon("mpdesktop.ico");
             cameraPlaceholderPanel =
     BuildCameraPlaceholderPanel();
-            StartWebcam();
+            //StartWebcam();
             //InitializeVideoPlayer();
             SuspendLayout();
             Text = "Vikra ASV Ground Control System";
@@ -638,7 +685,7 @@ namespace VikraASVMissionPlanner
     EventArgs e)
         {
             using (SettingsForm settingsForm =
-                new SettingsForm())
+                new SettingsForm(currentSettings, currentTheme))
             {
                 if (settingsForm.ShowDialog(this)
                     == DialogResult.OK)
@@ -663,7 +710,7 @@ namespace VikraASVMissionPlanner
             if (currentSettings == null)
                 return;
 
-            if (currentSettings.Theme == "Dark")
+            if (string.Equals(currentSettings.Theme, "Dark", StringComparison.OrdinalIgnoreCase))
             {
                 isDarkMode = true;
                 currentTheme = darkTheme;
@@ -672,6 +719,7 @@ namespace VikraASVMissionPlanner
             }
             else
             {
+                currentSettings.Theme = "Light";
                 isDarkMode = false;
                 currentTheme = lightTheme;
                 if (themeToggle != null)
@@ -733,6 +781,9 @@ namespace VikraASVMissionPlanner
                 currentSettings =
                     JsonConvert.DeserializeObject<AppSettings>(
                         json);
+
+                if (currentSettings == null)
+                    currentSettings = new AppSettings();
 
                 ApplySettings();
                 //if (currentSettings.AutoConnectPixhawk)
@@ -987,188 +1038,194 @@ namespace VikraASVMissionPlanner
             Panel page = new Panel
             {
                 Dock = DockStyle.Fill,
-                BackColor = Color.Black
+                BackColor = Color.FromArgb(8, 11, 15)
             };
+
+            targetSidebarPanel = new Panel
+            {
+                Dock = DockStyle.Right,
+                Width = 242,
+                BackColor = currentTheme.PanelBackground,
+                Padding = new Padding(1)
+            };
+
+            targetHeaderPanel = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 42,
+                BackColor = currentTheme.PanelAlt,
+                Padding = new Padding(12, 8, 10, 6)
+            };
+
+            Label title = new Label
+            {
+                Text = "TARGET INFORMATION",
+                Dock = DockStyle.Top,
+                Height = 25,
+                ForeColor = currentTheme.TextPrimary,
+                Font = new Font("Segoe UI Semibold", 10F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            targetHeaderPanel.Controls.Add(title);
+
+
+            targetDataPanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = currentTheme.PanelBackground,
+                Padding = new Padding(11, 10, 9, 8)
+            };
+            lblTargetData = new Label
+            {
+                Dock = DockStyle.Fill,
+                ForeColor = currentTheme.TextPrimary,
+                Font = new Font("Segoe UI", 9F, FontStyle.Regular),
+                Text = "AWAITING TARGET DETECTION\r\n\r\nSelect a detection when one appears in the video.",
+                TextAlign = ContentAlignment.TopLeft,
+                AutoEllipsis = true
+            };
+            targetDataPanel.Controls.Add(lblTargetData);
+
+            targetActionsPanel = new Panel
+            {
+                Dock = DockStyle.Bottom,
+                Height = 122,
+                BackColor = currentTheme.PanelAlt,
+                Padding = new Padding(10, 9, 10, 9)
+            };
+            targetActionGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 4,
+                Margin = Padding.Empty,
+                Padding = Padding.Empty,
+                BackColor = currentTheme.PanelAlt
+            };
+            targetActionGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 20F));
+            targetActionGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 27F));
+            targetActionGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 27F));
+            targetActionGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 27F));
+            Label actionHeading = new Label
+            {
+                Text = "TARGET ACTIONS",
+                Dock = DockStyle.Fill,
+                ForeColor = currentTheme.TextSecondary,
+                Font = new Font("Segoe UI", 8F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Margin = new Padding(0, 0, 0, 2)
+            };
+            targetActionGrid.Controls.Add(actionHeading, 0, 0);
+
+            targetModeToolTip = new ToolTip();
 
             targetCameraPictureBox =
                 new PictureBox
                 {
                     Dock = DockStyle.Fill,
-                    BackColor = Color.Black,
+                    BackColor = Color.FromArgb(5, 7, 10),
                     SizeMode = PictureBoxSizeMode.Zoom
                 };
 
             targetCameraPictureBox.Paint +=
                 TargetCameraPictureBox_Paint;
-            targetCameraPictureBox.MouseDoubleClick +=
-    TargetCameraPictureBox_MouseDoubleClick;
-
-            Label lbl =
-                new Label
-                {
-                    Name = "lblTargetModeTitle",
-                    Text = "TARGET MODE",
-                    ForeColor = Color.White,
-                    Font = new Font(
-                        "Segoe UI",
-                        18,
-                        FontStyle.Bold),
-                    AutoSize = true,
-                    BackColor = Color.Transparent,
-                    Location = new Point(20, 20)
-                };
-
-            btnTestTarget =
-                new Button
-                {
-                    Text = "TEST TARGET",
-                    Size = new Size(120, 40),
-                    Location = new Point(20, 60)
-                };
-
-            btnTestTarget.Click +=
-                BtnTestTarget_Click;
+            targetCameraPictureBox.MouseClick +=
+                TargetCameraPictureBox_MouseClick;
 
             page.Controls.Add(targetCameraPictureBox);
-            page.Controls.Add(lbl);
-            //page.Controls.Add(btnTestTarget);
+            page.Controls.Add(targetSidebarPanel);
+            targetSidebarPanel.Controls.Add(targetDataPanel);
 
-            lbl.BringToFront();
-            //btnTestTarget.BringToFront();
-            btnLockTarget =
-    new Button
-    {
-        Text = "LOCK TARGET",
+            btnLockTarget = CreateTargetActionButton("&LOCK TARGET", currentTheme.AccentBlue);
+            btnUnlockTarget = CreateTargetActionButton("DESELECT TARGET", currentTheme.AccentRed);
+            btnClearTargets = CreateTargetActionButton("CLEAR TARGETS", currentTheme.PanelBackground);
+            btnClearTargets.ForeColor = currentTheme.TextPrimary;
+            btnClearTargets.Height = 27;
+            btnLockTarget.Height = 27;
+            btnUnlockTarget.Height = 27;
+            btnLockTarget.Click += BtnLockTarget_Click;
+            btnUnlockTarget.Click += BtnUnlockTarget_Click;
+            btnClearTargets.Click += BtnClearTargets_Click;
+            targetModeToolTip.SetToolTip(btnLockTarget, "Send the selected bounding-box centre to the configured Kamikaze peer. Sending does not confirm a lock.");
+            targetModeToolTip.SetToolTip(btnUnlockTarget, "Clear the local selection. Kamikaze does not currently support a safe unlock command.");
+            targetModeToolTip.SetToolTip(btnClearTargets, "Remove all currently tracked detections.");
+            btnLockTarget.Dock = DockStyle.Fill;
+            btnUnlockTarget.Dock = DockStyle.Fill;
+            btnClearTargets.Dock = DockStyle.Fill;
+            btnLockTarget.Margin = new Padding(0, 1, 0, 1);
+            btnUnlockTarget.Margin = new Padding(0, 1, 0, 1);
+            btnClearTargets.Margin = new Padding(0, 1, 0, 1);
+            targetActionGrid.Controls.Add(btnLockTarget, 0, 1);
+            targetActionGrid.Controls.Add(btnUnlockTarget, 0, 2);
+            targetActionGrid.Controls.Add(btnClearTargets, 0, 3);
+            targetActionsPanel.Controls.Add(targetActionGrid);
+            targetSidebarPanel.Controls.Add(targetActionsPanel);
+            targetSidebarPanel.Controls.Add(targetHeaderPanel);
 
-        Size = new Size(150, 40),
-
-        Anchor =
-            AnchorStyles.Top |
-            AnchorStyles.Right,
-
-        Location =
-            new Point(
-                page.Width - 180,
-                20),
-
-        BackColor =
-            Color.FromArgb(
-                41,
-                98,
-                255),
-
-        ForeColor =
-            Color.White,
-
-        FlatStyle =
-            FlatStyle.Flat,
-
-        Font =
-            new Font(
-                "Segoe UI",
-                10,
-                FontStyle.Bold)
-    };
-
-            btnLockTarget.FlatAppearance.BorderSize = 0;
-
-            btnLockTarget.Click +=
-                BtnLockTarget_Click;
-
-            page.Controls.Add(btnLockTarget);
-            btnUnlockTarget =
-    new Button
-    {
-        Text = "UNLOCK TARGET",
-
-        Size = new Size(150, 40),
-
-        Anchor =
-            AnchorStyles.Top |
-            AnchorStyles.Right,
-
-        Location =
-            new Point(
-                page.Width - 180,
-                70),
-
-        BackColor =
-            Color.FromArgb(
-                220,
-                53,
-                69),
-
-        ForeColor =
-            Color.White,
-
-        FlatStyle =
-            FlatStyle.Flat,
-
-        Font =
-            new Font(
-                "Segoe UI",
-                10,
-                FontStyle.Bold)
-    };
-
-            btnUnlockTarget.FlatAppearance.BorderSize = 0;
-
-            btnUnlockTarget.Click +=
-                BtnUnlockTarget_Click;
-
-            page.Controls.Add(
-                btnUnlockTarget);
-
-            btnUnlockTarget.BringToFront();
-            btnClearTargets =
-    new Button
-    {
-        Text = "CLEAR TARGETS",
-
-        Size = new Size(150, 40),
-
-        Anchor =
-            AnchorStyles.Top |
-            AnchorStyles.Right,
-
-        Location =
-            new Point(
-                page.Width - 180,
-                120),
-
-        BackColor =
-            Color.FromArgb(
-                108,
-                117,
-                125),
-
-        ForeColor =
-            Color.White,
-
-        FlatStyle =
-            FlatStyle.Flat,
-
-        Font =
-            new Font(
-                "Segoe UI",
-                10,
-                FontStyle.Bold)
-    };
-
-            btnClearTargets.FlatAppearance.BorderSize = 0;
-
-            btnClearTargets.Click +=
-                BtnClearTargets_Click;
-
-            page.Controls.Add(
-                btnClearTargets);
-
-            btnClearTargets.BringToFront();
-
-            btnLockTarget.BringToFront();
+            page.Resize += (s, e) =>
+            {
+                targetSidebarPanel.Width = Math.Max(240, Math.Min(260, (int)Math.Round(page.ClientSize.Width * 0.18)));
+                targetCameraPictureBox?.Invalidate();
+            };
+            page.PerformLayout();
+            targetSidebarPanel.Width = Math.Max(240, Math.Min(260, (int)Math.Round(page.ClientSize.Width * 0.18)));
+            UpdateTargetModeStatus();
 
             return page;
         }
+
+        private Button CreateTargetActionButton(string text, Color color)
+        {
+            Button button = new Button
+            {
+                Text = text,
+                Height = 32,
+                BackColor = color,
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI Semibold", 8F, FontStyle.Bold),
+                Margin = Padding.Empty,
+                Cursor = Cursors.Hand,
+                UseVisualStyleBackColor = false
+            };
+            button.FlatAppearance.BorderColor = currentTheme.Border;
+            button.FlatAppearance.BorderSize = 1;
+            button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(color, 0.12F);
+            button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(color, 0.12F);
+            return button;
+        }
+
+        private void UpdateTargetModeStatus()
+        {
+            bool hasDetections = targets != null && targets.Count > 0;
+            bool hasSelection = selectedTarget != null;
+
+            if (btnLockTarget != null)
+            {
+                btnLockTarget.Enabled = true;
+                ApplyTargetActionTheme(btnLockTarget,
+                    hasSelection ? currentTheme.AccentBlue : currentTheme.PanelBackground,
+                    hasSelection ? Color.White : currentTheme.TextSecondary);
+                btnLockTarget.Cursor = hasSelection ? Cursors.Hand : Cursors.Default;
+            }
+            if (btnUnlockTarget != null)
+            {
+                btnUnlockTarget.Enabled = true;
+                ApplyTargetActionTheme(btnUnlockTarget,
+                    hasSelection ? currentTheme.AccentRed : currentTheme.PanelBackground,
+                    hasSelection ? Color.White : currentTheme.TextSecondary);
+                btnUnlockTarget.Cursor = hasSelection ? Cursors.Hand : Cursors.Default;
+            }
+            if (btnClearTargets != null)
+            {
+                btnClearTargets.Enabled = true;
+                ApplyTargetActionTheme(btnClearTargets,
+                    hasDetections ? currentTheme.PanelAlt : currentTheme.PanelBackground,
+                    hasDetections ? currentTheme.TextPrimary : currentTheme.TextSecondary);
+                btnClearTargets.Cursor = hasDetections ? Cursors.Hand : Cursors.Default;
+            }
+        }
+
         private Control BuildHelpPage()
         {
             Panel page = new Panel
@@ -1875,7 +1932,7 @@ namespace VikraASVMissionPlanner
             CreateHelpFeature(
                 "🖱",
                 "Target Selection",
-                "Double-click a target box to select it for further operations.",
+                "Click a target box to select it for further operations.",
                 220));
 
             targetModePage.Controls.Add(
@@ -2144,6 +2201,7 @@ namespace VikraASVMissionPlanner
     object sender,
     EventArgs e)
         {
+            targetTracker.Clear();
             targets.Clear();
 
             selectedTarget = null;
@@ -2157,7 +2215,15 @@ namespace VikraASVMissionPlanner
                     98,
                     255);
 
+            if (lblTargetData != null)
+            {
+                lblTargetData.Text =
+                    "AWAITING TARGET DETECTION\r\n\r\nSelect a detection when one appears in the video.";
+            }
+
             targetCameraPictureBox.Invalidate();
+            targetCommandSent = false;
+            UpdateTargetModeStatus();
         }
         private Button CreateHelpTopicButton(
     string key,
@@ -2346,136 +2412,81 @@ namespace VikraASVMissionPlanner
 
             return feature;
         }
-        private async void BtnUnlockTarget_Click(
+        private void BtnUnlockTarget_Click(
     object sender,
     EventArgs e)
         {
-            if (lastSenderEndpoint == null)
-            {
-                MessageBox.Show(
-                    "No sender endpoint available.");
+            // Kamikaze currently has no safe unlock command. Its receiver parses
+            // two integers and indexes both fields, so do not send "UNLOCK".
+            selectedTarget = null;
+            targetTracker.SelectedTarget = null;
+            runtimeTargetLocked = false;
+            targetCommandSent = false;
 
-                return;
-            }
-
-            try
-            {
-                byte[] data =
-                    Encoding.UTF8.GetBytes(
-                        "UNLOCK");
-
-                using (UdpClient udp =
-                    new UdpClient())
-                {
-                    await udp.SendAsync(
-                        data,
-                        data.Length,
-                        lastSenderEndpoint);
-                }
-
-                selectedTarget = null;
-
-                btnLockTarget.Text =
-                    "LOCK TARGET";
-
-                btnLockTarget.BackColor =
-                    Color.FromArgb(
-                        41,
-                        98,
-                        255);
-
-                targetCameraPictureBox.Invalidate();
-
-                MessageBox.Show(
-                    "Target Unlocked");
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    ex.Message,
-                    "Unlock Error");
-            }
+            btnLockTarget.Text = "LOCK TARGET";
+            btnLockTarget.BackColor = Color.FromArgb(41, 98, 255);
+            targetCameraPictureBox.Invalidate();
+            if (lblTargetData != null)
+                lblTargetData.Text = targets.Count > 0 && lastSenderEndpoint != null
+                    ? FormatTargetInfoText("LATEST DETECTION", lastSenderEndpoint, targets.OrderByDescending(t => t.LastReceivedUtc ?? DateTime.MinValue).First())
+                    : "AWAITING TARGET DETECTION\r\n\r\nSelect a detection when one appears in the video.";
+            UpdateTargetModeStatus();
         }
+        private RectangleF GetTargetDisplayRectangle(TargetData target)
+        {
+            return TargetOverlayRenderer.GetTargetDisplayRectangle(target, targetCameraPictureBox);
+        }
+
         private void TargetCameraPictureBox_Paint(
     object sender,
     PaintEventArgs e)
         {
-            foreach (var target in targets)
-            {
-                Color boxColor = Color.Red;
-
-                if (selectedTarget == target)
-                {
-                    boxColor = Color.Lime;
-                }
-
-                using (Pen pen =
-                    new Pen(boxColor, 3))
-                {
-                    e.Graphics.DrawRectangle(
-                        pen,
-                        target.PixelX,
-                        target.PixelY,
-                        target.Width,
-                        target.Height);
-                }
-            }
+            TargetOverlayRenderer.RenderTargets(e.Graphics, targets, selectedTarget, targetCameraPictureBox);
         }
-        private void TargetCameraPictureBox_MouseDoubleClick(
+
+        private static string FormatTargetInfoText(string header, System.Net.IPEndPoint senderEndpoint, TargetData target)
+        {
+            string frame = target.FrameWidth > 0 && target.FrameHeight > 0
+                ? $"{target.FrameWidth} × {target.FrameHeight}" : "N/A";
+            string received = target.LastReceivedUtc.HasValue
+                ? target.LastReceivedUtc.Value.ToLocalTime().ToString("HH:mm:ss.fff") : "N/A";
+            string world = target.HasWorldCoordinates
+                ? $"{target.XCoordinate}, {target.YCoordinate}" : "N/A";
+
+            return $"{header}\r\n" +
+                $"SENDER       {senderEndpoint?.Address?.ToString() ?? "N/A"}:{senderEndpoint?.Port.ToString() ?? "N/A"}\r\n" +
+                $"FRAME        {frame}\r\n\r\n" +
+                $"BOX ORIGIN   X {target.PixelX}   Y {target.PixelY}\r\n" +
+                $"BOX SIZE     {target.Width} × {target.Height}\r\n" +
+                $"LAST RX      {received}\r\n" +
+                $"WORLD        {world}";
+        }
+
+        private void TargetCameraPictureBox_MouseClick(
     object sender,
     MouseEventArgs e)
         {
-            foreach (var target in targets)
+            if (e.Button != MouseButtons.Left)
+                return;
+
+            TargetData hit = TargetOverlayRenderer.HitTest(e.Location, targets, targetCameraPictureBox);
+            if (hit != null)
             {
-                Rectangle rect =
-                    new Rectangle(
-                        target.PixelX,
-                        target.PixelY,
-                        target.Width,
-                        target.Height);
+                selectedTarget = hit;
+                targetTracker.SelectedTarget = hit;
 
-                if (rect.Contains(e.Location))
+                btnLockTarget.Text = "LOCK TARGET";
+                btnLockTarget.BackColor = Color.FromArgb(41, 98, 255);
+                targetCommandSent = false;
+
+                if (lblTargetData != null && lastSenderEndpoint != null)
                 {
-                    selectedTarget = target;
-
-                    btnLockTarget.Text = "LOCK TARGET";
-
-                    btnLockTarget.BackColor =
-                        Color.FromArgb(41, 98, 255);
-
-                    targetCameraPictureBox.Invalidate();
-
-                    MessageBox.Show(
-                        $"Target Selected\n\n" +
-                        $"Lat: {target.XCoordinate}\n" +
-                        $"Lon: {target.YCoordinate}");
-
-                    break;
+                    lblTargetData.Text = FormatTargetInfoText("SELECTED TARGET", lastSenderEndpoint, hit);
                 }
+
+                UpdateTargetModeStatus();
+                targetCameraPictureBox.Invalidate();
             }
-        }
-        private int testTargetCounter = 0;
-
-        private void BtnTestTarget_Click(
-            object sender,
-            EventArgs e)
-        {
-            targets.Add(
-                new TargetData
-                {
-                    PixelX = 100 + (testTargetCounter * 250),
-                    PixelY = 100 + (testTargetCounter * 50),
-
-                    XCoordinate = 235 + testTargetCounter,
-                    YCoordinate = 412 + testTargetCounter,
-
-                    Width = 200,
-                    Height = 150
-                });
-
-            testTargetCounter++;
-
-            targetCameraPictureBox.Invalidate();
         }
         private async void BtnLockTarget_Click(
     object sender,
@@ -2483,17 +2494,6 @@ namespace VikraASVMissionPlanner
         {
             if (selectedTarget == null)
             {
-                MessageBox.Show(
-                    "Please select a target first.");
-
-                return;
-            }
-
-            if (lastSenderEndpoint == null)
-            {
-                MessageBox.Show(
-                    "No sender endpoint available.");
-
                 return;
             }
 
@@ -2505,44 +2505,12 @@ namespace VikraASVMissionPlanner
                 btnLockTarget.BackColor =
                     Color.DarkOrange;
 
-                string message =
-                    $"{selectedTarget.XCoordinate}," +
-                    $"{selectedTarget.YCoordinate}";
+                await targetCommandSender.SendAsync(selectedTarget);
 
-
-                byte[] data =
-                    Encoding.UTF8.GetBytes(
-                        message);
-
-                using (UdpClient udp =
-                    new UdpClient())
-                {
-                    await udp.SendAsync(
-                        data,
-                        data.Length,
-                        lastSenderEndpoint);
-                }
-
-                //btnLockTarget.Text =
-                //    "TARGET LOCKED";
-
-                //btnLockTarget.BackColor =
-                //    Color.ForestGreen;
-                // Target lock has been successfully sent to the onboard system.
-
-                runtimeTargetLocked = true;
-
-                runtimeTargetX =
-                    selectedTarget.XCoordinate;
-
-                runtimeTargetY =
-                    selectedTarget.YCoordinate;
-
-                btnLockTarget.Text =
-                    "TARGET LOCKED";
-
-                btnLockTarget.BackColor =
-                    Color.ForestGreen;
+                btnLockTarget.Text = "SENT";
+                btnLockTarget.BackColor = Color.DarkOrange;
+                targetCommandSent = true;
+                UpdateTargetModeStatus();
             }
             catch (Exception ex)
             {
@@ -2558,71 +2526,245 @@ namespace VikraASVMissionPlanner
                         41,
                         98,
                         255);
+                targetCommandSent = false;
+                UpdateTargetModeStatus();
             }
         }
-        private async void StartTargetReceiver()
+        private void StartTargetReceiver()
         {
+            if (LicenseManager.UsageMode == LicenseUsageMode.Designtime || DesignMode)
+                return;
+
+            IPAddress receiverAddress = IPAddress.Parse("192.168.56.2");
+            bool addressChecked;
             try
             {
-                targetUdp =
-                    new System.Net.Sockets.UdpClient(5005);
-
-                while (true)
-                {
-                    var result =
-                        await targetUdp.ReceiveAsync();
-                    lastSenderEndpoint =
-    result.RemoteEndPoint;
-
-                    string message =
-                        System.Text.Encoding.UTF8.GetString(
-                            result.Buffer);
-                    //MessageBox.Show(message);
-
-                    string[] parts =
-                        message.Split(',');
-
-                    if (parts.Length < 6)
-                        continue;
-
-                    TargetData target =
-    new TargetData
-    {
-        PixelX = int.Parse(parts[0]),
-        PixelY = int.Parse(parts[1]),
-        XCoordinate =
-    int.Parse(parts[2]),
-
-        YCoordinate =
-    int.Parse(parts[3]),
-        Width = int.Parse(parts[4]),
-        Height = int.Parse(parts[5])
-    };
-
-                    targets.Add(target);
-
-                    //MessageBox.Show(
-                    //$"X={target.PixelX}\n" +
-                    //$"Y={target.PixelY}\n" +
-                    //$"W={target.Width}\n" +
-                    //$"H={target.Height}");//
-
-                    if (targetCameraPictureBox != null)
-                    {
-                        targetCameraPictureBox.Invoke(
-                            new Action(() =>
-                            {
-                                targetCameraPictureBox.Invalidate();
-                            }));
-                    }
-                }
+                addressChecked = TargetReceiverAddressGate.TryStart(receiverAddress, IsLocalAddressAvailable,
+                    () => StartTargetReceiverAtAddress(receiverAddress));
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
-                    ex.Message,
-                    "UDP Error");
+                System.Diagnostics.Debug.WriteLine($"[UDP_ADDRESS_CHECK_ERROR] {ex}");
+                if (lblTargetData != null)
+                    lblTargetData.Text = "RECEIVER WAITING\r\n\r\n" + ex.Message;
+                UpdateTargetModeStatus();
+                ScheduleTargetReceiverRetry();
+                return;
             }
+
+            if (!addressChecked)
+            {
+                if (lblTargetData != null)
+                {
+                    lblTargetData.Text = "RECEIVER WAITING\r\n\r\n" +
+                        $"Local address {receiverAddress} is not assigned. Vikra will retry automatically.";
+                }
+                UpdateTargetModeStatus();
+                ScheduleTargetReceiverRetry();
+            }
+        }
+
+        private static bool IsLocalAddressAvailable(IPAddress address)
+        {
+            return NetworkInterface.GetAllNetworkInterfaces()
+                .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
+                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+                .Any(unicast => unicast.Address.Equals(address));
+        }
+
+        private void ScheduleTargetReceiverRetry()
+        {
+            if (targetReceiverRetryTimer == null)
+            {
+                targetReceiverRetryTimer = new Timer { Interval = 1000 };
+                targetReceiverRetryTimer.Tick += (s, e) => StartTargetReceiver();
+            }
+            targetReceiverRetryTimer.Start();
+        }
+
+        private void StartTargetReceiverAtAddress(IPAddress receiverAddress)
+        {
+            targetReceiverRetryTimer?.Stop();
+
+            try
+            {
+                if (targetUdpReceiver?.IsRunning == true)
+                {
+                    targetReceiverRetryTimer?.Stop();
+                    return;
+                }
+
+                if (targetUdpReceiver != null)
+                {
+                    targetUdpReceiver.Stop();
+                    targetUdpReceiver.Dispose();
+                    targetUdpReceiver = null;
+                }
+
+                // Kamikaze binds specifically to 192.168.56.1:10050. Binding Vikra
+                // to its configured interface address avoids a wildcard bind clash
+                // during same-laptop testing and remains valid on the two-laptop setup.
+                targetUdpReceiver = new TargetUdpReceiver(
+                    10050,
+                    receiverAddress,
+                    new IPEndPoint(IPAddress.Parse("192.168.56.1"), 10050));
+                targetUdpReceiver.TargetDataReceived += TargetUdpReceiver_TargetDataReceived;
+                targetUdpReceiver.DiagnosticMessageLogged += (s, msg) =>
+                {
+                    // Diagnostic logged by TargetUdpReceiver is already mirrored to Debug and Console
+                };
+                targetUdpReceiver.ErrorOccurred += (s, ex) =>
+                {
+                    System.Diagnostics.Debug.WriteLine($"[UDP_DIAGNOSTIC] Receiver error: {ex.Message}");
+                    Console.WriteLine($"[UDP_DIAGNOSTIC] Receiver error: {ex.Message}");
+                    BeginInvokeSafely(() =>
+                    {
+                        if (lblTargetData != null)
+                        {
+                            if (ex is SocketException addressException &&
+                                addressException.SocketErrorCode == SocketError.AddressNotAvailable)
+                            {
+                                lblTargetData.Text = "TARGET DATA RECEIVER WAITING\r\n\r\n" +
+                                    $"Local address {receiverAddress} is not ready. Vikra will retry automatically.";
+                                UpdateTargetModeStatus();
+                                ScheduleTargetReceiverRetry();
+                                return;
+                            }
+
+                            lblTargetData.Text = "TARGET DATA RECEIVER ERROR\r\n\r\n" +
+                                (ex is SocketException se && se.SocketErrorCode == SocketError.AddressAlreadyInUse
+                                    ? $"Port {targetUdpReceiver?.Port ?? 10050} is already in use by another process or application. Target reception is paused."
+                                    : ex.Message);
+                        }
+                        UpdateTargetModeStatus();
+                    }, "UDP_ERROR_UI");
+                };
+
+                targetUdpReceiver.Start();
+                if (targetUdpReceiver.IsRunning)
+                    targetReceiverRetryTimer?.Stop();
+                UpdateTargetModeStatus();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[UDP_STARTUP_ERROR] {ex}");
+                Console.WriteLine($"[UDP_STARTUP_ERROR] {ex}");
+                if (lblTargetData != null && IsHandleCreated && !IsDisposed)
+                {
+                    lblTargetData.Text = "TARGET DATA RECEIVER ERROR\r\n\r\n" + ex.Message;
+                }
+                UpdateTargetModeStatus();
+            }
+        }
+
+        private void StartTargetStaleTimer()
+        {
+            if (targetStaleTimer != null)
+                return;
+
+            targetStaleTimer = new Timer { Interval = 1000 };
+            targetStaleTimer.Tick += (s, e) =>
+            {
+                int countBeforePrune = targetTracker.Targets.Count;
+                TargetData selectionBeforePrune = targetTracker.SelectedTarget;
+                targetTracker.PruneStaleTargets();
+                if (targetTracker.Targets.Count == countBeforePrune)
+                    return;
+
+                targets = new List<TargetData>(targetTracker.Targets);
+                selectedTarget = targetTracker.SelectedTarget;
+                if (selectedTarget == null)
+                {
+                    btnLockTarget.Text = "LOCK TARGET";
+                    btnLockTarget.BackColor = Color.FromArgb(41, 98, 255);
+                }
+
+                targetCameraPictureBox?.Invalidate();
+                if (targets.Count == 0 && lblTargetData != null)
+                    lblTargetData.Text = "AWAITING TARGET DETECTION\r\n\r\nSelect a detection when one appears in the video.";
+                else if (selectionBeforePrune != null && selectedTarget == null && lblTargetData != null)
+                {
+                    TargetData latestTarget = targets
+                        .OrderByDescending(target => target.LastReceivedUtc ?? DateTime.MinValue)
+                        .FirstOrDefault();
+                    if (latestTarget != null && lastSenderEndpoint != null)
+                        lblTargetData.Text = FormatTargetInfoText("LATEST DETECTION", lastSenderEndpoint, latestTarget);
+                }
+                UpdateTargetModeStatus();
+            };
+            targetStaleTimer.Start();
+        }
+
+        private void BeginInvokeSafely(Action action, string operation)
+        {
+            if (action == null || IsDisposed || !IsHandleCreated)
+                return;
+
+            try
+            {
+                BeginInvoke(action);
+            }
+            catch (ObjectDisposedException)
+            {
+                // The form closed between the handle check and BeginInvoke.
+            }
+            catch (InvalidOperationException ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[{operation}] UI dispatch skipped: {ex.Message}");
+            }
+        }
+
+        private void TargetUdpReceiver_TargetDataReceived(object sender, TargetDataReceivedEventArgs e)
+        {
+            if (this.IsDisposed)
+                return;
+
+            string endpointInfo = $"{e.RemoteEndPoint?.Address}:{e.RemoteEndPoint?.Port}";
+            System.Diagnostics.Debug.WriteLine($"[TARGET_PIPELINE] Valid target data received from {endpointInfo}. Enqueuing to UI thread...");
+            Console.WriteLine($"[TARGET_PIPELINE] Valid target data received from {endpointInfo}. Enqueuing to UI thread...");
+
+            Action updateUiAction = () =>
+            {
+                try
+                {
+                    TargetData incoming = e.Target;
+                    lastSenderEndpoint = e.RemoteEndPoint;
+
+                    TargetData matchedTarget = targetTracker.ProcessIncomingTarget(incoming, lastSenderEndpoint);
+
+                    // Synchronize local targets reference for backward compatibility
+                    targets = new List<TargetData>(targetTracker.Targets);
+                    selectedTarget = targetTracker.SelectedTarget;
+
+                    bool uiUpdated = false;
+                    if (lblTargetData != null && matchedTarget != null)
+                    {
+                        string header = (selectedTarget != null && selectedTarget == matchedTarget)
+                            ? "SELECTED TARGET"
+                            : "LATEST DETECTION";
+
+                        lblTargetData.Text = FormatTargetInfoText(header, lastSenderEndpoint, matchedTarget);
+                        uiUpdated = true;
+                    }
+
+                    if (targetCameraPictureBox != null)
+                    {
+                        targetCameraPictureBox.Invalidate();
+                    }
+                    UpdateTargetModeStatus();
+
+                    string trackingInfo = $"Matched={matchedTarget != null}, TotalTracked={targets.Count}, Selected={selectedTarget == matchedTarget}, UIUpdated={uiUpdated}";
+                    System.Diagnostics.Debug.WriteLine($"[TARGET_PIPELINE] Target reached tracking & UI: {trackingInfo}");
+                    Console.WriteLine($"[TARGET_PIPELINE] Target reached tracking & UI: {trackingInfo}");
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[TARGET_PIPELINE_ERROR] Error in UI target processing: {ex.Message}");
+                    Console.WriteLine($"[TARGET_PIPELINE_ERROR] Error in UI target processing: {ex.Message}");
+                }
+            };
+
+            BeginInvokeSafely(updateUiAction, "TARGET_PIPELINE");
         }
 
         private Control BuildDataTelemetrySidebar()
@@ -3714,113 +3856,233 @@ Color valueColor)
         private void StartCamera(string source)
         {
             StopCamera();
-            if (webcamCapture != null)
-            {
-                webcamCapture.Release();
-                webcamCapture.Dispose();
-            }
+            if (cameraManager == null) return;
 
-            int cameraIndex;
+            cameraManager.FrameAcquired -= CameraManager_FrameAcquired;
+            cameraManager.FrameAcquired += CameraManager_FrameAcquired;
 
-            if (int.TryParse(source, out cameraIndex))
+            if (!cameraManager.Start(source))
             {
-                webcamCapture =
-                    new OpenCvSharp.VideoCapture(
-                        cameraIndex);
-            }
-            else
-            {
-                webcamCapture =
-    new OpenCvSharp.VideoCapture(
-        source,
-        OpenCvSharp.VideoCaptureAPIs.FFMPEG);
-            }
-
-            if (!webcamCapture.IsOpened())
-            {
-                MessageBox.Show(
-                    "Unable to open camera.");
+                MessageBox.Show("Unable to open camera.");
                 return;
             }
 
-            webcamFrame =
-                new OpenCvSharp.Mat();
-
-            if (webcamTimer == null)
+            if (int.TryParse(source, out int cameraIndex))
             {
-                webcamTimer =
-                    new System.Windows.Forms.Timer();
-
-                webcamTimer.Interval = 33;
-
-                webcamTimer.Tick +=
-                    WebcamTimer_Tick;
+                webcamConnected = true;
+                btnUseWebcam.Text = "Disconnect";
+            }
+            else
+            {
+                rtspConnected = true;
+                btnConnectRtsp.Text = "Disconnect";
             }
 
-            webcamTimer.Start();
+            lblCameraStatus.Text = "Connected";
         }
+
+        private void CameraManager_FrameAcquired(object sender, Bitmap frame)
+        {
+            if (frame == null || isCameraShuttingDown || IsDisposed || Disposing || !IsHandleCreated)
+                return;
+
+            bool needCameraCopy = cameraPictureBox != null && !cameraPictureBox.IsDisposed && !cameraPictureBox.Disposing;
+            bool needTargetCopy = targetCameraPictureBox != null && !targetCameraPictureBox.IsDisposed && !targetCameraPictureBox.Disposing;
+            if (!needCameraCopy && !needTargetCopy)
+                return;
+
+            Bitmap cameraCopy = null;
+            Bitmap targetCopy = null;
+
+            try
+            {
+                // Clone synchronously before returning because CameraManager disposes the source frame immediately.
+                if (needCameraCopy)
+                {
+                    cameraCopy = (Bitmap)frame.Clone();
+                }
+
+                if (needTargetCopy)
+                {
+                    targetCopy = (Bitmap)frame.Clone();
+                }
+            }
+            catch
+            {
+                cameraCopy?.Dispose();
+                targetCopy?.Dispose();
+                return;
+            }
+
+            bool shouldScheduleRender = false;
+            Bitmap supersededCameraFrame;
+            Bitmap supersededTargetFrame;
+
+            lock (cameraFrameSync)
+            {
+                if (isCameraShuttingDown || IsDisposed || Disposing || !IsHandleCreated)
+                {
+                    cameraCopy?.Dispose();
+                    targetCopy?.Dispose();
+                    return;
+                }
+
+                supersededCameraFrame = pendingCameraFrame;
+                supersededTargetFrame = pendingTargetFrame;
+                pendingCameraFrame = cameraCopy;
+                pendingTargetFrame = targetCopy;
+                pendingFrameGeneration = cameraFrameGeneration;
+
+                if (!isCameraFrameRenderQueued)
+                {
+                    isCameraFrameRenderQueued = true;
+                    shouldScheduleRender = true;
+                }
+            }
+
+            supersededCameraFrame?.Dispose();
+            supersededTargetFrame?.Dispose();
+
+            if (shouldScheduleRender)
+            {
+                try
+                {
+                    BeginInvoke((Action)RenderPendingCameraFrames);
+                }
+                catch
+                {
+                    ClearPendingCameraFrames(false, true);
+                }
+            }
+        }
+
+        private void RenderPendingCameraFrames()
+        {
+            Bitmap cameraFrame;
+            Bitmap targetFrame;
+            long frameGeneration;
+            long activeGeneration;
+
+            lock (cameraFrameSync)
+            {
+                isCameraFrameRenderQueued = false;
+                cameraFrame = pendingCameraFrame;
+                pendingCameraFrame = null;
+                targetFrame = pendingTargetFrame;
+                pendingTargetFrame = null;
+                frameGeneration = pendingFrameGeneration;
+                activeGeneration = cameraFrameGeneration;
+            }
+
+            if (isCameraShuttingDown || IsDisposed || Disposing || frameGeneration != activeGeneration)
+            {
+                cameraFrame?.Dispose();
+                targetFrame?.Dispose();
+                return;
+            }
+
+            try
+            {
+                AssignPictureBoxImage(cameraPictureBox, ref cameraFrame);
+                AssignPictureBoxImage(targetCameraPictureBox, ref targetFrame);
+            }
+            finally
+            {
+                cameraFrame?.Dispose();
+                targetFrame?.Dispose();
+            }
+        }
+
+        private void ClearPendingCameraFrames(bool advanceGeneration, bool resetQueueFlag = false)
+        {
+            Bitmap staleCameraFrame;
+            Bitmap staleTargetFrame;
+
+            lock (cameraFrameSync)
+            {
+                if (advanceGeneration)
+                {
+                    cameraFrameGeneration++;
+                }
+
+                if (resetQueueFlag)
+                {
+                    isCameraFrameRenderQueued = false;
+                }
+
+                staleCameraFrame = pendingCameraFrame;
+                pendingCameraFrame = null;
+                staleTargetFrame = pendingTargetFrame;
+                pendingTargetFrame = null;
+            }
+
+            staleCameraFrame?.Dispose();
+            staleTargetFrame?.Dispose();
+        }
+
+        private static void AssignPictureBoxImage(PictureBox pictureBox, ref Bitmap nextImage)
+        {
+            if (nextImage == null)
+                return;
+
+            if (pictureBox == null || pictureBox.IsDisposed || pictureBox.Disposing)
+            {
+                nextImage.Dispose();
+                nextImage = null;
+                return;
+            }
+
+            Image previousImage = pictureBox.Image;
+            pictureBox.Image = nextImage;
+            nextImage = null;
+
+            if (previousImage != null && !ReferenceEquals(previousImage, pictureBox.Image))
+            {
+                previousImage.Dispose();
+            }
+        }
+
+        private static void ClearPictureBoxImage(PictureBox pictureBox)
+        {
+            if (pictureBox == null || pictureBox.IsDisposed || pictureBox.Disposing)
+                return;
+
+            Image previousImage = pictureBox.Image;
+            if (previousImage != null)
+            {
+                pictureBox.Image = null;
+                previousImage.Dispose();
+            }
+        }
+
         private void StartWebcam()
         {
             StartCamera("0");
         }
+
         private void StopCamera()
         {
-            webcamTimer?.Stop();
+            ClearPendingCameraFrames(true);
 
-            if (webcamCapture != null)
+            if (cameraManager != null)
             {
-                webcamCapture.Release();
-                webcamCapture.Dispose();
-                webcamCapture = null;
+                cameraManager.FrameAcquired -= CameraManager_FrameAcquired;
+                cameraManager.Stop();
             }
 
-            if (cameraPictureBox.Image != null)
-            {
-                cameraPictureBox.Image.Dispose();
-                cameraPictureBox.Image = null;
-            }
+            ClearPictureBoxImage(cameraPictureBox);
+            ClearPictureBoxImage(targetCameraPictureBox);
 
             rtspConnected = false;
             webcamConnected = false;
 
-            btnConnectRtsp.Text = "Connect";
-            btnUseWebcam.Text = "Webcam";
+            if (btnConnectRtsp != null && !btnConnectRtsp.IsDisposed)
+                btnConnectRtsp.Text = "Connect";
+            if (btnUseWebcam != null && !btnUseWebcam.IsDisposed)
+                btnUseWebcam.Text = "Webcam";
 
-            lblCameraStatus.Text = "Disconnected";
-        }
-        private void WebcamTimer_Tick(
-    object sender,
-    EventArgs e)
-        {
-            if (webcamCapture == null)
-                return;
-
-            if (!webcamCapture.Read(webcamFrame))
-                return;
-
-            if (webcamFrame.Empty())
-                return;
-
-            Bitmap frame =
-                OpenCvSharp.Extensions.BitmapConverter
-                    .ToBitmap(webcamFrame);
-
-            // DATA PAGE CAMERA
-            cameraPictureBox.Image?.Dispose();
-
-            cameraPictureBox.Image =
-                (Bitmap)frame.Clone();
-
-            // TARGET MODE CAMERA
-            if (targetCameraPictureBox != null)
-            {
-                targetCameraPictureBox.Image?.Dispose();
-
-                targetCameraPictureBox.Image =
-                    (Bitmap)frame.Clone();
-            }
-
-            frame.Dispose();
+            if (lblCameraStatus != null && !lblCameraStatus.IsDisposed)
+                lblCameraStatus.Text = "Disconnected";
         }
         private void SwapViewports()
         {
@@ -6836,8 +7098,31 @@ Color valueColor)
         // THEME
         // ═══════════════════════════════════════════════════════════════
 
-        public void ApplyDarkTheme() { isDarkMode = true; currentTheme = darkTheme; ApplyTheme(); }
-        public void ApplyLightTheme() { isDarkMode = false; currentTheme = lightTheme; ApplyTheme(); }
+        public void ApplyDarkTheme()
+        {
+            isDarkMode = true;
+            currentTheme = darkTheme;
+            if (themeToggle != null) themeToggle.Checked = true;
+            ApplyTheme();
+            PersistSelectedTheme();
+        }
+
+        public void ApplyLightTheme()
+        {
+            isDarkMode = false;
+            currentTheme = lightTheme;
+            if (themeToggle != null) themeToggle.Checked = false;
+            ApplyTheme();
+            PersistSelectedTheme();
+        }
+
+        private void PersistSelectedTheme()
+        {
+            if (currentSettings == null)
+                currentSettings = new AppSettings();
+            currentSettings.Theme = isDarkMode ? "Dark" : "Light";
+            SaveSettings();
+        }
         public void ToggleTheme() { if (isDarkMode) ApplyLightTheme(); else ApplyDarkTheme(); }
 
 
@@ -6855,17 +7140,15 @@ Color valueColor)
             foreach (SectionPanel sp in sectionPanels)
                 sp.Theme = currentTheme;
 
-            foreach (Button b in accentButtons) b.FlatAppearance.BorderColor = currentTheme.Border;
-            foreach (Button b in neutralButtons)
-            {
-                b.FlatAppearance.BorderColor = currentTheme.Border;
-                b.BackColor = currentTheme.AccentBlue;
-                b.ForeColor = Color.White;
-            }
-            foreach (ComboBox c in comboBoxes) { c.BackColor = currentTheme.PanelAlt; c.ForeColor = currentTheme.TextPrimary; }
+            foreach (Button b in accentButtons) ApplyButtonTheme(b);
+            foreach (Button b in neutralButtons) ApplyButtonTheme(b);
+            foreach (ComboBox c in comboBoxes) { c.BackColor = currentTheme.PanelAlt; c.ForeColor = currentTheme.TextPrimary; c.FlatStyle = FlatStyle.Flat; }
 
             themeToggle.Theme = currentTheme;
             themeToggle.Checked = isDarkMode;
+
+            if (headerPanel != null)
+                ApplyHeaderTheme(headerPanel);
 
             foreach (ThemeAwareControl ctrl in themeAwareControls) { ctrl.Theme = currentTheme; ctrl.Invalidate(); }
 
@@ -6873,10 +7156,17 @@ Color valueColor)
             dgvWaypoints.GridColor = currentTheme.Border;
             dgvWaypoints.DefaultCellStyle.BackColor = currentTheme.PanelBackground;
             dgvWaypoints.DefaultCellStyle.ForeColor = currentTheme.TextPrimary;
-            dgvWaypoints.DefaultCellStyle.SelectionBackColor = ControlPaint.Light(currentTheme.PanelAlt);
-            dgvWaypoints.DefaultCellStyle.SelectionForeColor = currentTheme.TextPrimary;
+            dgvWaypoints.DefaultCellStyle.SelectionBackColor = currentTheme.AccentBlue;
+            dgvWaypoints.DefaultCellStyle.SelectionForeColor = Color.White;
+            dgvWaypoints.RowsDefaultCellStyle.BackColor = currentTheme.PanelBackground;
+            dgvWaypoints.RowsDefaultCellStyle.ForeColor = currentTheme.TextPrimary;
+            dgvWaypoints.AlternatingRowsDefaultCellStyle.BackColor = currentTheme.PanelAlt;
+            dgvWaypoints.AlternatingRowsDefaultCellStyle.ForeColor = currentTheme.TextPrimary;
             dgvWaypoints.ColumnHeadersDefaultCellStyle.BackColor = currentTheme.PanelAlt;
             dgvWaypoints.ColumnHeadersDefaultCellStyle.ForeColor = currentTheme.TextPrimary;
+            dgvWaypoints.ColumnHeadersDefaultCellStyle.SelectionBackColor = currentTheme.PanelAlt;
+            dgvWaypoints.ColumnHeadersDefaultCellStyle.SelectionForeColor = currentTheme.TextPrimary;
+            dgvWaypoints.DefaultCellStyle.NullValue = string.Empty;
             dgvWaypoints.RowTemplate.Height = 26;
 
             if (lblStatusBarReady != null)
@@ -6904,14 +7194,11 @@ Color valueColor)
                 UpdateDataTabButtons(string.IsNullOrEmpty(visibleTab.Key) ? "Quick" : visibleTab.Key);
             }
             RefreshMapFromMission();
-            foreach (Label lbl in themeLabels)
-            {
-                lbl.ForeColor = currentTheme.TextPrimary;
-            }
             foreach (ComboBox cmb in telemetryCardDropdowns.Values)
             {
                 cmb.BackColor = currentTheme.PanelBackground;
                 cmb.ForeColor = currentTheme.TextPrimary;
+                cmb.FlatStyle = FlatStyle.Flat;
             }
             foreach (RoundedPanel rp in
          dataMapHost.Controls.OfType<RoundedPanel>())
@@ -6939,10 +7226,14 @@ Color valueColor)
 
         private void ApplyMissionTheme()
         {
+            if (missionPage != null)
+                ApplyThemeRecursive(missionPage);
         }
 
         private void ApplyDataTheme()
         {
+            if (dataPage != null)
+                ApplyThemeRecursive(dataPage);
         }
 
         private void ApplySimulationTheme()
@@ -6977,6 +7268,34 @@ Color valueColor)
             // Keep the live camera viewport black
             if (targetCameraPictureBox != null)
                 targetCameraPictureBox.BackColor = Color.Black;
+            if (targetSidebarPanel != null)
+                targetSidebarPanel.BackColor = currentTheme.PanelBackground;
+            if (targetHeaderPanel != null)
+                targetHeaderPanel.BackColor = currentTheme.PanelAlt;
+            if (targetDataPanel != null)
+                targetDataPanel.BackColor = currentTheme.PanelBackground;
+            if (lblTargetData != null)
+                lblTargetData.ForeColor = currentTheme.TextPrimary;
+            if (targetActionsPanel != null)
+                targetActionsPanel.BackColor = currentTheme.PanelAlt;
+            if (targetActionGrid != null)
+                targetActionGrid.BackColor = currentTheme.PanelAlt;
+            if (btnLockTarget != null)
+                ApplyTargetActionTheme(btnLockTarget, currentTheme.AccentBlue, Color.White);
+            if (btnUnlockTarget != null)
+                ApplyTargetActionTheme(btnUnlockTarget, currentTheme.AccentRed, Color.White);
+            if (btnClearTargets != null)
+                ApplyTargetActionTheme(btnClearTargets, currentTheme.PanelAlt, currentTheme.TextPrimary);
+            UpdateTargetModeStatus();
+        }
+
+        private void ApplyTargetActionTheme(Button button, Color backColor, Color foreColor)
+        {
+            button.BackColor = backColor;
+            button.ForeColor = foreColor;
+            button.FlatAppearance.BorderColor = currentTheme.Border;
+            button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(backColor);
+            button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(backColor);
         }
 
         private void ApplyHelpTheme()
@@ -7030,24 +7349,104 @@ Color valueColor)
                     ctrl.BackColor = currentTheme.PanelBackground;
                 }
 
+                if (ctrl is TextBox || ctrl is ComboBox || ctrl is NumericUpDown)
+                {
+                    ctrl.BackColor = currentTheme.PanelAlt;
+                    ctrl.ForeColor = currentTheme.TextPrimary;
+                    if (ctrl is ComboBox comboBox)
+                        comboBox.FlatStyle = FlatStyle.Flat;
+                }
+                else if (ctrl is CheckBox || ctrl is RadioButton || ctrl is GroupBox)
+                {
+                    ctrl.ForeColor = currentTheme.TextPrimary;
+                    if (ctrl is CheckBox checkBox)
+                    {
+                        checkBox.BackColor = currentTheme.PanelBackground;
+                        checkBox.FlatStyle = FlatStyle.Flat;
+                    }
+                }
+
+                if (ctrl is Button button)
+                    ApplyButtonTheme(button);
+
 
                 if (ctrl is Label lbl)
                 {
-                    if (lbl.Name == "lblTargetModeTitle")
-                        continue;
-                    if (lbl.ForeColor != currentTheme.AccentBlue &&
-                        lbl.ForeColor != currentTheme.AccentYellow &&
-                        lbl.ForeColor != currentTheme.AccentPurple &&
-                        lbl.ForeColor != currentTheme.Success &&
-                        lbl.ForeColor != currentTheme.AccentRed)
-                    {
-                        lbl.ForeColor = currentTheme.TextPrimary;
-                    }
+                    lbl.ForeColor = ResolveThemeTextColor(lbl.ForeColor);
                 }
 
 
                 ApplyThemeRecursive(ctrl);
             }
+        }
+
+        private void ApplyHeaderTheme(Control parent)
+        {
+            if (parent is Panel || parent is TableLayoutPanel || parent is FlowLayoutPanel)
+                parent.BackColor = currentTheme.HeaderBackground;
+            if (parent is Label label)
+                label.ForeColor = ResolveThemeTextColor(label.ForeColor);
+            if (parent is Button button)
+            {
+                if (headerTabs.ContainsValue(button))
+                {
+                    button.BackColor = currentTheme.HeaderBackground;
+                    button.FlatAppearance.BorderColor = currentTheme.Border;
+                    button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(currentTheme.HeaderBackground);
+                    button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(currentTheme.HeaderBackground);
+                }
+                else
+                    ApplyButtonTheme(button);
+            }
+            foreach (Control child in parent.Controls)
+                ApplyHeaderTheme(child);
+        }
+
+        private Color ResolveThemeTextColor(Color original)
+        {
+            if (original == darkTheme.TextMuted || original == lightTheme.TextMuted) return currentTheme.TextMuted;
+            if (original == darkTheme.TextSecondary || original == lightTheme.TextSecondary) return currentTheme.TextSecondary;
+            if (original == darkTheme.AccentBlue || original == lightTheme.AccentBlue) return currentTheme.AccentBlue;
+            if (original == darkTheme.AccentYellow || original == lightTheme.AccentYellow) return currentTheme.AccentYellow;
+            if (original == darkTheme.AccentPurple || original == lightTheme.AccentPurple) return currentTheme.AccentPurple;
+            if (original == darkTheme.Success || original == lightTheme.Success) return currentTheme.Success;
+            if (original == darkTheme.AccentRed || original == lightTheme.AccentRed) return currentTheme.AccentRed;
+            return currentTheme.TextPrimary;
+        }
+
+        private void ApplyButtonTheme(Button button)
+        {
+            if (button == btnLockTarget || button == btnUnlockTarget || button == btnClearTargets)
+                return;
+
+            if (accentButtons.Contains(button))
+            {
+                button.BackColor = string.Equals(button.Text, "DISARM", StringComparison.OrdinalIgnoreCase)
+                    ? currentTheme.AccentRed
+                    : currentTheme.AccentBlue;
+                button.ForeColor = Color.White;
+            }
+            else if (neutralButtons.Contains(button) ||
+                     button.BackColor == darkTheme.PanelAlt || button.BackColor == lightTheme.PanelAlt ||
+                     button.BackColor == darkTheme.PanelBackground || button.BackColor == lightTheme.PanelBackground)
+            {
+                button.BackColor = currentTheme.PanelAlt;
+                button.ForeColor = currentTheme.TextPrimary;
+            }
+            else if (button.BackColor == darkTheme.AccentBlue || button.BackColor == lightTheme.AccentBlue)
+            {
+                button.BackColor = currentTheme.AccentBlue;
+                button.ForeColor = Color.White;
+            }
+            else if (button.BackColor == darkTheme.AccentRed || button.BackColor == lightTheme.AccentRed)
+            {
+                button.BackColor = currentTheme.AccentRed;
+                button.ForeColor = Color.White;
+            }
+
+            button.FlatAppearance.BorderColor = currentTheme.Border;
+            button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(button.BackColor);
+            button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(button.BackColor);
         }
         // ═══════════════════════════════════════════════════════════════
         // MAP RENDERING
@@ -8369,7 +8768,7 @@ $"Yaw={MainV2.comPort.MAV.cs.yaw:F2}");
 
                 tab.Value.ForeColor =
     active ? currentTheme.AccentBlue :
-    Color.White;
+    currentTheme.TextPrimary;
 
                 tab.Value.Font =
                     new Font(
@@ -8520,7 +8919,8 @@ $"Yaw={MainV2.comPort.MAV.cs.yaw:F2}");
             button.FlatAppearance.BorderColor = currentTheme.Border;
             button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(backColor);
             button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(backColor);
-            if (accent) accentButtons.Add(button); else neutralButtons.Add(button);
+            bool hasAccentSurface = accent || backColor == currentTheme.AccentBlue || backColor == currentTheme.AccentRed;
+            if (hasAccentSurface) accentButtons.Add(button); else neutralButtons.Add(button);
             return button;
         }
 
@@ -8641,336 +9041,4 @@ $"Yaw={MainV2.comPort.MAV.cs.yaw:F2}");
             return panel;
         }
     }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// GEOMETRY VALUE TYPE
-// ═══════════════════════════════════════════════════════════════════
-
-internal struct PointD
-{
-    public double X;
-    public double Y;
-    public PointD(double x, double y) { X = x; Y = y; }
-    public override string ToString() => $"({X:F2}, {Y:F2})";
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// THEME COLORS
-// ═══════════════════════════════════════════════════════════════════
-
-internal sealed class ThemeColors
-{
-    public Color AppBackground { get; set; }
-    public Color HeaderBackground { get; set; }
-    public Color PanelBackground { get; set; }
-    public Color PanelAlt { get; set; }
-    public Color Border { get; set; }
-    public Color TextPrimary { get; set; }
-    public Color TextSecondary { get; set; }
-    public Color TextMuted { get; set; }
-    public Color AccentBlue { get; set; }
-    public Color Success { get; set; }
-    public Color AccentYellow { get; set; }
-    public Color AccentPurple { get; set; }
-    public Color AccentRed { get; set; }
-
-    public static ThemeColors CreateDark() => new ThemeColors
-    {
-        AppBackground = ColorTranslator.FromHtml("#0A0F1A"),
-        HeaderBackground = ColorTranslator.FromHtml("#070D17"),
-        PanelBackground = ColorTranslator.FromHtml("#0F1620"),
-        PanelAlt = ColorTranslator.FromHtml("#151E2E"),
-        Border = ColorTranslator.FromHtml("#1D2B40"),
-        TextPrimary = Color.White,
-        TextSecondary = ColorTranslator.FromHtml("#B8C7D9"),
-        TextMuted = ColorTranslator.FromHtml("#6B7A8E"),
-        AccentBlue = ColorTranslator.FromHtml("#2563EB"),
-        Success = ColorTranslator.FromHtml("#22C55E"),
-        AccentYellow = ColorTranslator.FromHtml("#FACC15"),
-        AccentPurple = ColorTranslator.FromHtml("#A855F7"),
-        AccentRed = ColorTranslator.FromHtml("#EF4444")
-    };
-
-    public static ThemeColors CreateLight() => new ThemeColors
-    {
-        AppBackground = ColorTranslator.FromHtml("#EEF2F7"),
-        HeaderBackground = Color.White,
-        PanelBackground = Color.White,
-        PanelAlt = ColorTranslator.FromHtml("#E7EDF5"),
-        Border = ColorTranslator.FromHtml("#C8D4E3"),
-        TextPrimary = ColorTranslator.FromHtml("#111827"),
-        TextSecondary = ColorTranslator.FromHtml("#334155"),
-        TextMuted = ColorTranslator.FromHtml("#64748B"),
-        AccentBlue = ColorTranslator.FromHtml("#2563EB"),
-        Success = ColorTranslator.FromHtml("#22C55E"),
-        AccentYellow = ColorTranslator.FromHtml("#FACC15"),
-        AccentPurple = ColorTranslator.FromHtml("#A855F7"),
-        AccentRed = ColorTranslator.FromHtml("#EF4444")
-    };
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// DRAWING UTILITIES
-// ═══════════════════════════════════════════════════════════════════
-
-internal static class UiDrawing
-{
-    public static GraphicsPath CreateRoundedRectangle(Rectangle bounds, int radius)
-    {
-        GraphicsPath path = new GraphicsPath();
-        int d = radius * 2;
-        Rectangle arc = new Rectangle(bounds.Location, new Size(d, d));
-        path.AddArc(arc, 180, 90);
-        arc.X = bounds.Right - d; path.AddArc(arc, 270, 90);
-        arc.Y = bounds.Bottom - d; path.AddArc(arc, 0, 90);
-        arc.X = bounds.Left; path.AddArc(arc, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-}
-
-internal abstract class ThemeAwareControl : Control
-{
-    private ThemeColors theme;
-
-    public ThemeColors Theme
-    {
-        get => theme;
-        set
-        {
-            theme = value;
-            OnThemeChanged();
-            Invalidate();
-        }
-    }
-
-    protected virtual void OnThemeChanged()
-    {
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// ROUNDED PANEL
-// ═══════════════════════════════════════════════════════════════════
-
-internal sealed class RoundedPanel : ThemeAwareControl
-{
-    public Color FillColor { get; set; }
-    public int Radius { get; set; } = 6;
-
-    public RoundedPanel()
-    {
-        DoubleBuffered = true;
-
-        SetStyle(
-            ControlStyles.AllPaintingInWmPaint |
-            ControlStyles.UserPaint |
-            ControlStyles.OptimizedDoubleBuffer |
-            ControlStyles.ResizeRedraw,
-            true);
-    }
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-
-        using (GraphicsPath path =
-            UiDrawing.CreateRoundedRectangle(
-                new Rectangle(0, 0, Width, Height),
-                Radius))
-        {
-            Region = new Region(path);
-        }
-    }
-    protected override void OnThemeChanged()
-    {
-        if (Theme != null)
-            FillColor = Theme.PanelAlt;
-    }
-
-    protected override void OnPaintBackground(PaintEventArgs e)
-    {
-        if (Radius <= 0 || Width <= 2 || Height <= 2)
-        {
-            base.OnPaintBackground(e);
-            return;
-        }
-
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-
-        using (GraphicsPath path = UiDrawing.CreateRoundedRectangle(
-            new Rectangle(0, 0, Width - 1, Height - 1), Radius))
-        using (SolidBrush brush = new SolidBrush(FillColor))
-        //using (Pen pen = new Pen(Theme?.Border ?? Color.Gray, 1f))
-        using (Pen pen = new Pen(
-    Color.FromArgb(
-        40,
-        60,
-        90),
-    1f))
-        {
-            e.Graphics.FillPath(brush, path);
-            e.Graphics.DrawPath(pen, path);
-        }
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// SECTION PANEL
-// ═══════════════════════════════════════════════════════════════════
-
-internal sealed class SectionPanel : ThemeAwareControl
-{
-    private readonly Panel headerPanel;
-    private readonly Label titleLabel;
-    public Panel Content { get; private set; }
-
-    public SectionPanel()
-    {
-        DoubleBuffered = true;
-        headerPanel = new Panel { Dock = DockStyle.Top, Height = 30, Padding = new Padding(12, 6, 12, 6) };
-        titleLabel = new Label
-        {
-            Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
-            TextAlign = ContentAlignment.MiddleLeft,
-            Location = new Point(10, 0),
-            AutoSize = false,
-            Height = 30
-        };
-        headerPanel.Controls.Add(titleLabel);
-        titleLabel.BackColor = Color.Transparent;
-        titleLabel.ForeColor = Color.White;
-        Content = new Panel { Dock = DockStyle.Fill };
-        Controls.Add(Content);
-        Controls.Add(headerPanel);
-    }
-
-    public string Title { get { return titleLabel.Text; } set { titleLabel.Text = value.ToUpperInvariant(); } }
-
-    protected override void OnLayout(LayoutEventArgs e)
-    {
-        base.OnLayout(e);
-        if (titleLabel != null) titleLabel.Width = Width - 20;
-    }
-    public new ThemeColors Theme
-    {
-        get => base.Theme;
-        set
-        {
-            base.Theme = value;
-
-            if (value != null)
-            {
-                titleLabel.ForeColor = value.TextPrimary;
-                headerPanel.BackColor = value.PanelBackground;
-                Content.BackColor = value.PanelBackground;
-            }
-
-            Invalidate();
-        }
-    }
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        if (Theme == null || Width <= 2 || Height <= 2) return;
-        BackColor = Theme.PanelBackground;
-        headerPanel.BackColor = Theme.PanelBackground;
-        Content.BackColor = Theme.PanelBackground;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (GraphicsPath path = UiDrawing.CreateRoundedRectangle(new Rectangle(0, 0, Width - 1, Height - 1), 8))
-        using (Pen bp = new Pen(Theme.Border))
-        using (SolidBrush bg = new SolidBrush(Theme.PanelBackground))
-        {
-            e.Graphics.FillPath(bg, path);
-            e.Graphics.DrawPath(bp, path);
-            e.Graphics.DrawLine(bp, 1, headerPanel.Height, Width - 2, headerPanel.Height);
-        }
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// LOGO
-// ═══════════════════════════════════════════════════════════════════
-
-internal sealed class LogoControl : ThemeAwareControl
-{
-    public LogoControl()
-    {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        if (Width <= 8 || Height <= 8 || Theme == null) return;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (Pen pen = new Pen(Theme.AccentBlue, 3.5F))
-        {
-            e.Graphics.DrawArc(pen, 2, 2, 22, 16, 205, 110);
-            e.Graphics.DrawLine(pen, 6, 9, 26, 9);
-            e.Graphics.DrawLine(pen, 7, 17, 23, 17);
-        }
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// THEME TOGGLE
-// ═══════════════════════════════════════════════════════════════════
-
-internal sealed class ThemeToggleControl : ThemeAwareControl
-{
-    private readonly Timer animationTimer;
-    private float knobProgress;
-    private bool isChecked;
-    public event EventHandler ToggleChanged;
-
-    public ThemeToggleControl()
-    {
-        Size = new Size(65, 26);
-        Cursor = Cursors.Hand;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-        animationTimer = new Timer { Interval = 15 };
-        animationTimer.Tick += (s, e) =>
-        {
-            float target = isChecked ? 1F : 0F;
-            float delta = target > knobProgress ? 0.16F : -0.16F;
-            knobProgress += delta;
-            if ((delta > 0 && knobProgress >= target) || (delta < 0 && knobProgress <= target))
-            { knobProgress = target; animationTimer.Stop(); }
-            Invalidate();
-        };
-    }
-
-    public bool Checked { get { return isChecked; } set { isChecked = value; knobProgress = isChecked ? 1F : 0F; Invalidate(); } }
-
-    protected override void OnClick(EventArgs e)
-    {
-        base.OnClick(e);
-        isChecked = !isChecked;
-        animationTimer.Start();
-        ToggleChanged?.Invoke(this, EventArgs.Empty);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        if (Width <= 40 || Height <= 20 || Theme == null) return;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        Color back = isChecked ? Theme.AccentBlue : Theme.PanelAlt;
-        using (GraphicsPath path = UiDrawing.CreateRoundedRectangle(new Rectangle(0, 0, Width - 1, Height - 1), Height / 2))
-        using (SolidBrush brush = new SolidBrush(back))
-        using (Pen pen = new Pen(Theme.Border))
-        { e.Graphics.FillPath(brush, path); e.Graphics.DrawPath(pen, path); }
-        using (SolidBrush sb = new SolidBrush(Theme.AccentYellow))
-        using (SolidBrush mb = new SolidBrush(Color.White))
-        {
-            e.Graphics.FillEllipse(sb, 7, 7, 5, 5);
-            e.Graphics.FillEllipse(mb, Width - 12, 7, 5, 5);
-        }
-        int kx = 3 + (int)((Width - 24) * knobProgress);
-
-        using (SolidBrush kb = new SolidBrush(Color.White))
-            e.Graphics.FillEllipse(kb, kx, 3, 18, 18);
-    }
-    
 }

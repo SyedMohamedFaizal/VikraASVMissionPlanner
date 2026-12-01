@@ -13,9 +13,23 @@
         /// <param name="disposing">true if managed resources should be disposed; otherwise, false.</param>
         protected override void Dispose(bool disposing)
         {
-            if (disposing && (components != null))
+            if (disposing)
             {
-                components.Dispose();
+                isCameraShuttingDown = true;
+                ClearPendingCameraFrames(true, true);
+                ClearPictureBoxImage(cameraPictureBox);
+                ClearPictureBoxImage(targetCameraPictureBox);
+
+                if (cameraManager != null)
+                {
+                    cameraManager.FrameAcquired -= CameraManager_FrameAcquired;
+                    cameraManager.Dispose();
+                }
+
+                if (components != null)
+                {
+                    components.Dispose();
+                }
             }
             base.Dispose(disposing);
         }

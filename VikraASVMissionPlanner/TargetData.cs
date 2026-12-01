@@ -19,5 +19,13 @@ namespace VikraASVMissionPlanner
         public int Width { get; set; }
 
         public int Height { get; set; }
+
+        public int FrameWidth { get; set; }
+
+        public int FrameHeight { get; set; }
+
+        public bool HasWorldCoordinates { get; set; } = true;
+
+        public DateTime? LastReceivedUtc { get; set; }
     }
 }

@@ -13,6 +13,7 @@
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <Deterministic>true</Deterministic>
     <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
+    <RuntimeIdentifiers>win;win-x86;win-x64</RuntimeIdentifiers>
     <ApplicationIcon>mpdesktop.ico</ApplicationIcon>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
@@ -80,7 +81,8 @@
     </Reference>
     <Reference Include="log4net, Version=2.0.13.0, Culture=neutral, PublicKeyToken=669e0ddf0bb1aa2a, processorArchitecture=MSIL">
       <SpecificVersion>False</SpecificVersion>
-      <HintPath>C:\MissionPlanner\bin\Debug\net461\log4net.dll</HintPath>
+      <HintPath>C:\MissionPlanner\MissionPlannerTests\bin\Debug\net472\log4net.dll</HintPath>
+      <Private>True</Private>
     </Reference>
     <Reference Include="MAVLink, Version=1.0.0.0, Culture=neutral, PublicKeyToken=38326cb7e06851fc, processorArchitecture=MSIL">
       <SpecificVersion>False</SpecificVersion>
@@ -178,6 +180,25 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="MoosTest.cs" />
+    <Compile Include="Controls\LogoControl.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Controls\RoundedPanel.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Controls\SectionPanel.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Controls\ThemeAwareControl.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Controls\ThemeColors.cs" />
+    <Compile Include="Controls\ThemeToggleControl.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Controls\UiDrawing.cs" />
+    <Compile Include="Models\PointD.cs" />
     <Compile Include="Form1.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -202,6 +223,11 @@
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Services\MissionPlannerAdapter.cs" />
+    <Compile Include="Services\TargetUdpReceiver.cs" />
+    <Compile Include="Services\TargetCoordinateCommandSender.cs" />
+    <Compile Include="Services\CameraManager.cs" />
+    <Compile Include="Managers\TargetTracker.cs" />
+    <Compile Include="UI\TargetOverlayRenderer.cs" />
     <Compile Include="TargetData.cs" />
     <Compile Include="WaypointEditForm.cs" />
     <EmbeddedResource Include="Properties\Resources.resx">
